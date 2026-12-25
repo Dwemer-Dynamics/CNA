@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "cna",
   "name": "Campaign for North Africa (1940-43)",
   "author": "Dwemer Dynamics",
@@ -22,9 +22,71 @@
   },
   "branches": {
     "default": "main",
-    "allowed": ["main"]
+    "allowed": [
+      "main"
+    ]
   },
   "assets": {
     "icon": "ui/images/rommel.png"
+  },
+  "game": {
+    "id": "cna-browser",
+    "name": "Browser Operations Room (Standalone)",
+    "executable": "Open-CNA-Operations-Room.url",
+    "version": "1979 SPI Complete 1:1 Ruleset (111 Turns, 9 Scenarios)",
+    "loader": "No PC game install or mod loader required. CNA runs inside DwemerDistro and opens in your web browser.",
+    "enable_in_game": "Standalone browser wargame - no external game needed. Click Install above, then open CNA from Mods -> Custom mods -> Open (or visit http://127.0.0.1:19000/CnaServer/ui/)."
+  },
+  "distribution": {
+    "server": {
+      "root": ".",
+      "include": [
+        "*.php",
+        "lib/**",
+        "data/**/*.json",
+        "data/**/*.md",
+        "rules/**",
+        "rulings/**",
+        "sql/**",
+        "ui/*.php",
+        "ui/images/**",
+        "ui/dist/index.html",
+        "ui/dist/assets/**",
+        "config/config.example.php",
+        "scripts/*.php",
+        "scripts/*.sh",
+        "LICENSES/**",
+        "THIRD_PARTY_NOTICES.md",
+        "README.md"
+      ],
+      "exclude": [
+        "**/*.map",
+        "scripts/publish_release.py"
+      ]
+    },
+    "client": {
+      "root": "client",
+      "include": [
+        "Open-CNA-Operations-Room.url",
+        "README.txt"
+      ],
+      "exclude": [],
+      "install": {
+        "profile": "game-directory",
+        "path": "cna-shortcuts",
+        "config_path": "cna-kagrenac.json"
+      }
+    }
+  },
+  "features": [
+    "1:1 1979 SPI Campaign for North Africa rules engine (111 turns, 9 scenarios, 18-phase sequence of play)",
+    "10 AI commanders (5 per side) with 8 personality presets, sliders, and 3-round War Council debate",
+    "Fast stage tactical decision model (JEV / OpenRouter) plus PostgreSQL AAR memory, credibility, and threat heatmaps",
+    "Authentic 1979 SPI Operations Room UI with war-room ink overlays, replay timeline forking, and printable AAR War Diary",
+    "Play as Spectator, Human Player, or C-in-C Takeover with delegated natural-language orders"
+  ],
+  "testing": {
+    "summary": "Verified across 11 automated PHP + PostgreSQL test suites (2,197 assertions), live OpenRouter + JEV A/B/C benchmarks, and full 111-turn North Africa campaign simulations.",
+    "evidence_path": "README.md"
   }
 }

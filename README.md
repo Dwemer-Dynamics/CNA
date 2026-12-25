@@ -48,12 +48,15 @@ CNA is a DwemerDistro custom mod that implements a 1:1 digital simulation of SPI
 You need Windows with [DwemerDistro](https://github.com/Dwemer-Dynamics/DwemerDistro-Installer/releases/latest) (PHP 8.4 + PostgreSQL 17). No Node.js toolchain is needed in WSL — the built 1979 Operations Room UI is bundled in [`ui/dist/`](ui/dist/).
 
 1. **Install [DwemerDistro](https://github.com/Dwemer-Dynamics/DwemerDistro-Installer/releases/latest), then click Update Distro.** Follow the [DwemerDistro installation guide](https://dwemerdynamics.com/custom-mods/installation/#InstallDistro).
-2. **Install CNA inside DwemerDistro WSL:**
+2. **Install CNA from the DwemerDistro Launcher (1-click):**
+   - Open **Mods → Custom mods → Browse community mods**
+   - Select **Campaign for North Africa (1940-43)** and click **Install** (no external game install needed — CNA is a standalone browser app)
+   - Or install from WSL CLI:
 
    ```bash
-   sudo ddistro_custom_mod check https://github.com/Dwemer-Dynamics/CNA --json
-   sudo ddistro_custom_mod install https://github.com/Dwemer-Dynamics/CNA
-   sudo ddistro_custom_mod start-services cna
+   sudo ddistro_custom_mod release-check https://github.com/Dwemer-Dynamics/CNA --json
+   # Copy commit + release_hash from release-check:
+   sudo ddistro_custom_mod release-install https://github.com/Dwemer-Dynamics/CNA --tag v1.0.1 --expect-commit <COMMIT> --expect-release <RELEASE_SHA256>
    ```
 
 3. **Open the Operations Room:** Go to [http://127.0.0.1:19000/CnaServer/ui/](http://127.0.0.1:19000/CnaServer/ui/) (port `19000` is DwemerDistro’s default `CUSTOM_MODS_PORT`; CNA uses relative URLs and follows any `19000–19999` port set in `/etc/dwemerdistro_services.conf`). Verify service health at [http://127.0.0.1:19000/CnaServer/health.php](http://127.0.0.1:19000/CnaServer/health.php).
@@ -71,10 +74,7 @@ You need Windows with [DwemerDistro](https://github.com/Dwemer-Dynamics/DwemerDi
 
 ### Updating CNA
 
-```bash
-sudo ddistro_custom_mod update cna
-sudo ddistro_custom_mod start-services cna
-```
+Open **Mods → Custom mods → Campaign for North Africa (1940-43)** in the DwemerDistro Launcher and click **Update**, or run `ddistro_custom_mod release-check` / `release-update cna` in WSL.
 
 ## Help
 
