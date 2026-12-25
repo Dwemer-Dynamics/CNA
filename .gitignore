@@ -1,0 +1,20 @@
+# Private DwemerDistro configuration
+/config/config.php
+/config/*.lock
+/config/*.tmp*
+/config/.config-*.php
+.env*
+
+# Keep ui/dist/ and its .vite/manifest.json available for installation.
+/ui-src/node_modules/
+/ui-src/.vite/
+__pycache__/
+
+# Local runtime and scratch files
+logs/
+*.log
+*.pid
+tmp/
+scratch/
+.DS_Store
+Thumbs.db

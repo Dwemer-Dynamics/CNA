@@ -1,0 +1,115 @@
+{
+  "index.html": {
+    "file": "assets/app.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "dynamicImports": [
+      "src/api/demo.ts"
+    ],
+    "css": [
+      "assets/app.css"
+    ],
+    "assets": [
+      "assets/barlow-latin-400-normal.woff2",
+      "assets/barlow-latin-400-normal.woff",
+      "assets/barlow-latin-600-normal.woff2",
+      "assets/barlow-latin-600-normal.woff",
+      "assets/barlow-condensed-latin-500-normal.woff2",
+      "assets/barlow-condensed-latin-500-normal.woff",
+      "assets/barlow-condensed-latin-600-normal.woff2",
+      "assets/barlow-condensed-latin-600-normal.woff",
+      "assets/ibm-plex-mono-latin-400-normal.woff2",
+      "assets/ibm-plex-mono-latin-400-normal.woff",
+      "assets/ibm-plex-mono-latin-500-normal.woff2",
+      "assets/ibm-plex-mono-latin-500-normal.woff",
+      "assets/courier-prime-latin-400-normal.woff2",
+      "assets/courier-prime-latin-400-normal.woff",
+      "assets/courier-prime-latin-700-normal.woff2",
+      "assets/courier-prime-latin-700-normal.woff",
+      "assets/barlow-condensed-latin-700-normal.woff2",
+      "assets/barlow-condensed-latin-700-normal.woff"
+    ]
+  },
+  "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-500-normal.woff": {
+    "file": "assets/barlow-condensed-latin-500-normal.woff",
+    "src": "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-500-normal.woff"
+  },
+  "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-500-normal.woff2": {
+    "file": "assets/barlow-condensed-latin-500-normal.woff2",
+    "src": "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-500-normal.woff2"
+  },
+  "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-600-normal.woff": {
+    "file": "assets/barlow-condensed-latin-600-normal.woff",
+    "src": "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-600-normal.woff"
+  },
+  "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-600-normal.woff2": {
+    "file": "assets/barlow-condensed-latin-600-normal.woff2",
+    "src": "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-600-normal.woff2"
+  },
+  "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-700-normal.woff": {
+    "file": "assets/barlow-condensed-latin-700-normal.woff",
+    "src": "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-700-normal.woff"
+  },
+  "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-700-normal.woff2": {
+    "file": "assets/barlow-condensed-latin-700-normal.woff2",
+    "src": "node_modules/@fontsource/barlow-condensed/files/barlow-condensed-latin-700-normal.woff2"
+  },
+  "node_modules/@fontsource/barlow/files/barlow-latin-400-normal.woff": {
+    "file": "assets/barlow-latin-400-normal.woff",
+    "src": "node_modules/@fontsource/barlow/files/barlow-latin-400-normal.woff"
+  },
+  "node_modules/@fontsource/barlow/files/barlow-latin-400-normal.woff2": {
+    "file": "assets/barlow-latin-400-normal.woff2",
+    "src": "node_modules/@fontsource/barlow/files/barlow-latin-400-normal.woff2"
+  },
+  "node_modules/@fontsource/barlow/files/barlow-latin-600-normal.woff": {
+    "file": "assets/barlow-latin-600-normal.woff",
+    "src": "node_modules/@fontsource/barlow/files/barlow-latin-600-normal.woff"
+  },
+  "node_modules/@fontsource/barlow/files/barlow-latin-600-normal.woff2": {
+    "file": "assets/barlow-latin-600-normal.woff2",
+    "src": "node_modules/@fontsource/barlow/files/barlow-latin-600-normal.woff2"
+  },
+  "node_modules/@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff": {
+    "file": "assets/courier-prime-latin-400-normal.woff",
+    "src": "node_modules/@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff"
+  },
+  "node_modules/@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff2": {
+    "file": "assets/courier-prime-latin-400-normal.woff2",
+    "src": "node_modules/@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff2"
+  },
+  "node_modules/@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff": {
+    "file": "assets/courier-prime-latin-700-normal.woff",
+    "src": "node_modules/@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff"
+  },
+  "node_modules/@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff2": {
+    "file": "assets/courier-prime-latin-700-normal.woff2",
+    "src": "node_modules/@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff2"
+  },
+  "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff": {
+    "file": "assets/ibm-plex-mono-latin-400-normal.woff",
+    "src": "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff"
+  },
+  "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2": {
+    "file": "assets/ibm-plex-mono-latin-400-normal.woff2",
+    "src": "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2"
+  },
+  "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff": {
+    "file": "assets/ibm-plex-mono-latin-500-normal.woff",
+    "src": "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff"
+  },
+  "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2": {
+    "file": "assets/ibm-plex-mono-latin-500-normal.woff2",
+    "src": "node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2"
+  },
+  "src/api/demo.ts": {
+    "file": "assets/demo.js",
+    "name": "demo",
+    "src": "src/api/demo.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "index.html"
+    ]
+  }
+}

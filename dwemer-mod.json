@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "cna",
+  "name": "Campaign for North Africa (1940-43)",
+  "author": "Dwemer Dynamics",
+  "project_url": "https://github.com/Dwemer-Dynamics/CNA",
+  "server_folder": "CnaServer",
+  "description": "1:1 Campaign for North Africa (1979) tabletop wargame engine with AI command staffs, 3-round War Council, fast stage decision models, full logistics/air simulation, and Operations Room UI.",
+  "dashboard_path": "ui/",
+  "health_path": "health.php",
+  "requirements": {
+    "php": "8.2",
+    "postgresql": true
+  },
+  "setup": {
+    "config_template": "config/config.example.php",
+    "config_path": "config/config.php",
+    "token_placeholder": "CHANGE_ME_TOKEN",
+    "database_placeholder": "cna_ai_mod",
+    "migrate_script": "scripts/migrate.php",
+    "service_script": "scripts/service.sh"
+  },
+  "branches": {
+    "default": "main",
+    "allowed": ["main"]
+  },
+  "assets": {
+    "icon": "ui/images/rommel.png"
+  }
+}
