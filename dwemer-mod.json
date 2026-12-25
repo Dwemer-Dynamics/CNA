@@ -41,6 +41,7 @@
     "server": {
       "root": ".",
       "include": [
+        "dwemer-mod.json",
         "*.php",
         "lib/**",
         "data/**/*.json",
