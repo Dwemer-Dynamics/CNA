@@ -361,6 +361,9 @@ final class LlmClient
         }
 
         $rawContent = ($decoded['choices'][0]['message']['content'] ?? $decoded['choices'][0]['text'] ?? '');
+        if (is_string($rawContent)) {
+            $rawContent = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $rawContent);
+        }
         if (!is_string($rawContent) || trim($rawContent) === '') {
             $err = 'Provider returned an empty completion.';
             if ($allowFallback) {

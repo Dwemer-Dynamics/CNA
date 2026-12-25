@@ -1699,11 +1699,31 @@ final class CampaignStore
 
     private static function encodeJson(mixed $value): string
     {
-        $json = json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
+        $clean = self::stripNullBytes($value);
+        $json = json_encode(
+            $clean,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_INVALID_UTF8_SUBSTITUTE
+        );
         if ($json === false) {
             throw new RuntimeException('JSON encoding failed: ' . json_last_error_msg());
         }
-        return $json;
+        return str_replace(['\\u0000', "\0"], '', $json);
+    }
+
+    private static function stripNullBytes(mixed $value): mixed
+    {
+        if (is_string($value)) {
+            return str_replace("\0", '', $value);
+        }
+        if (is_array($value)) {
+            $out = [];
+            foreach ($value as $k => $v) {
+                $cleanKey = is_string($k) ? str_replace("\0", '', $k) : $k;
+                $out[$cleanKey] = self::stripNullBytes($v);
+            }
+            return $out;
+        }
+        return $value;
     }
 
     /**

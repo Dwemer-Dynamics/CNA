@@ -198,6 +198,8 @@ final class Database
         foreach ($params as $p) {
             if (is_bool($p)) {
                 $out[] = $p ? 't' : 'f';
+            } elseif (is_string($p)) {
+                $out[] = str_replace("\0", '', $p);
             } else {
                 $out[] = $p;
             }
