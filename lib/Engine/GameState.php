@@ -3186,7 +3186,15 @@ final class GameState
                 }
             }
 
-            $anchors = array_slice(array_keys($anchorHexes), 0, 4);
+            // Trucks start where they can fill up: dumps with fuel, plus the Cairo base for the Commonwealth.
+            $fueled = $side === 'cw' && $map->hasHex('E1830') && !isset($enemyHexes['E1830']) ? ['E1830' => true] : [];
+            foreach ($state->data['logistics']['dumps'] as $d) {
+                if (isset($anchorHexes[$d['hex'] ?? '']) && ($d['side'] ?? '') === $side && (float) ($d['fuel'] ?? 0.0) > 0.0) {
+                    $fueled[(string) $d['hex']] = true;
+                }
+            }
+
+            $anchors = array_slice(array_keys($fueled ?: $anchorHexes), 0, 6);
             if ($anchors === []) {
                 continue;
             }
@@ -3196,11 +3204,8 @@ final class GameState
                 $pool = ['light' => 10, 'medium' => 30, 'heavy' => 10];
             }
 
-            $numConvoys = min(max(1, count($anchors)), 4);
-            // If only 1–2 anchors exist and pool is large, spawn 3 convoys across the available anchors
-            if ($numConvoys < 3 && ($pool['light'] + $pool['medium'] + $pool['heavy']) >= 60) {
-                $numConvoys = 3;
-            }
+            // Columns of about 30 truck points can serve several positions in the same stage.
+            $numConvoys = min(max(count($anchors), (int) ceil(array_sum($pool) / 30)), 12);
 
             for ($i = 0; $i < $numConvoys; $i++) {
                 $cHex = $anchors[$i % count($anchors)];

@@ -51,7 +51,7 @@ $play = static function (GameState $state, string $side, string $phase = Phase::
 
 foreach (['tobruk', 'benghazi'] as $to) {
     $a = $base;
-    foreach (['tobruk', 'bardia', 'derna', 'benghazi'] as $id) {
+    foreach (['tobruk', 'bardia', 'derna', 'benghazi', 'sollum'] as $id) {
         if ($id !== $to) {
             $a['logistics']['ports'][$id]['efficiency'] = 0;
         }
@@ -59,7 +59,8 @@ foreach (['tobruk', 'benghazi'] as $to) {
     $state = GameState::fromArray($a);
     $cmds = $play($state, 'axis', Phase::OP_TRUCK_CONVOY);
     $ships = array_values(array_filter($cmds, static fn ($c) => $c['type'] === 'coastal_ship_move'));
-    $check(count(array_unique(array_column($ships, 'ship_id'))) === 2, 'Two distinct ships');
+    $ids = array_column($ships, 'ship_id');
+    $check(count($ids) >= 2 && $ids === array_unique($ids), 'Distinct ships');
     foreach ($ships as $ship) {
         $check($ship['from_port'] === 'tripoli' && $ship['to_port'] === $to, 'Open port only');
         $check($state->logistics()['dumps']['port:' . $to][$ship['supply_type']] > 0, 'Cargo landed');
