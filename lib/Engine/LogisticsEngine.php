@@ -1115,7 +1115,8 @@ final class LogisticsEngine
                 $baseWater = $sp > 0 ? 1.0 : 0.0; // Infantry battalion or company: 1 WP per stage
             } else {
                 // Vehicles, guns (R-022), motorized units & trucks: 1 WP per SP/truck ONLY if CPA spent (§52.42)
-                if ($unitClass === 'infantry' && $sp > 0) {
+                // A motorised HQ or engineer unit has no infantry battalion, so it drinks only when it moves.
+                if ($unitClass === 'infantry' && $sp > 0 && ($spentCpa || !in_array($unitType, ['hq', 'engineer'], true))) {
                     $baseWater += 1.0;
                 }
                 if ($spentCpa) {
@@ -1298,7 +1299,8 @@ final class LogisticsEngine
         $isMotorized = !empty($unit['motorized']) || in_array(strtolower((string) ($unit['unit_class'] ?? '')), ['armor', 'gun', 'truck'], true);
 
         $fuelCap = $isMotorized ? max((float) ($unit['supply_caps']['fuel'] ?? 40.0), $this->calculateFuelCapacity($unit, $data), 24.0) : 0.0;
-        $waterCap = max((float) ($unit['supply_caps']['water'] ?? 30.0), max(16.0, (float) ($sp * 4)));
+        // Moving trucks need 1 Water Point each, doubled in hot weather (§52.42), so a unit must be able to carry that.
+        $waterCap = max((float) ($unit['supply_caps']['water'] ?? 30.0), 16.0, $sp * 4.0, ($sp + array_sum($unit['trucks_assigned'] ?? [])) * 2.0);
         $storesCap = max((float) ($unit['supply_caps']['stores'] ?? 36.0), max(24.0, (float) ($sp * 6)));
         $ammoCap = max((float) ($unit['supply_caps']['ammo'] ?? 40.0), max(20.0, (float) ($sp * 4)));
 
@@ -3082,13 +3084,19 @@ final class LogisticsEngine
             if (!is_array($groups) || $groups === []) {
                 continue;
             }
-            foreach ($groups as $idx => $grp) {
-                $pts = (int) ($grp['points'] ?? 0);
+            // Prisoners in one hex eat together, so single captives do not each cost a full store.
+            $byHex = [];
+            foreach ($groups as $grp) {
+                $hex = (string) ($grp['hex'] ?? '');
+                $byHex[$hex] = ($byHex[$hex] ?? 0) + (int) ($grp['points'] ?? 0);
+            }
+            $fedPoints = 0;
+            $drawn = [];
+            foreach ($byHex as $hex => $pts) {
                 if ($pts <= 0) {
                     continue;
                 }
                 $storesNeeded = (float) ceil($pts / 5.0); // R-053: 1 store per 5 prisoners rounded up
-                $hex = (string) ($grp['hex'] ?? '');
                 if ($hex !== '' && $this->deductFromHexDumps($arr, $hex, 'stores', $storesNeeded) + 1e-6 >= $storesNeeded) {
                     continue;
                 }
@@ -3109,8 +3117,13 @@ final class LogisticsEngine
                 }
                 if ($nearestDumpId !== null) {
                     $arr['logistics']['dumps'][$nearestDumpId]['stores'] -= $storesNeeded;
-                    $events[] = self::makeEvent($arr, 'logistics', $side, '51.12/R-053', "Fed {$pts} prisoners ({$storesNeeded} stores from {$nearestDumpId}).", 'prisoner_stores');
+                    $fedPoints += $pts;
+                    $drawn[$nearestDumpId] = ($drawn[$nearestDumpId] ?? 0.0) + $storesNeeded;
                 }
+            }
+            if ($drawn !== []) {
+                $events[] = self::makeEvent($arr, 'logistics', $side, '51.12/R-053',
+                    "Fed {$fedPoints} prisoners (" . array_sum($drawn) . ' stores from ' . implode(', ', array_keys($drawn)) . ').', 'prisoner_stores');
             }
         }
         return $events;
