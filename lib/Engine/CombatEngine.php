@@ -698,7 +698,7 @@ final class CombatEngine
                 $this->addPrisoners($state, $attSide, $targetHex, $totalPrisoners, implode(',', $surrenderedIds));
             }
             $this->awardVictoryCohesion($state, $attackers);
-            $this->advanceIntoVacatedHex($state, $attackers, $targetHex, !empty($options['advance_after_combat']));
+            $this->advanceIntoVacatedHex($state, $map, $data, $attackers, $targetHex, !empty($options['advance_after_combat']));
             $state->incrementCombats();
             $events[] = $state->recordEvent(
                 'combat',
@@ -848,7 +848,7 @@ final class CombatEngine
             $state->syncRng($rng);
             $prisoners = $this->surrenderUnits($state, $defenders, $attSide, $targetHex);
             $this->awardVictoryCohesion($state, $attackers);
-            $this->advanceIntoVacatedHex($state, $attackers, $targetHex, !empty($options['advance_after_combat']));
+            $this->advanceIntoVacatedHex($state, $map, $data, $attackers, $targetHex, !empty($options['advance_after_combat']));
             $state->incrementCombats();
             $events[] = $state->recordEvent('combat', $attSide, "Defenders at {$targetHex} surrendered on morale check (roll {$defMoraleRoll}); {$prisoners} prisoner(s).", 'SPI 17.25');
             return ['ok' => true, 'morale_surrender' => $defSide, 'prisoners' => $prisoners, 'events' => $events];
@@ -1053,7 +1053,7 @@ final class CombatEngine
         $advanced = false;
         if ($defenderVacated) {
             $this->awardVictoryCohesion($state, $attackers);
-            $advanced = $this->advanceIntoVacatedHex($state, $attackers, $targetHex, !empty($options['advance_after_combat']));
+            $advanced = $this->advanceIntoVacatedHex($state, $map, $data, $attackers, $targetHex, !empty($options['advance_after_combat']));
         }
 
         // Reveal units involved in close assault
@@ -2247,21 +2247,33 @@ final class CombatEngine
     }
 
     /**
+     * Moves the winning attackers in, up to the hex's stacking ceiling (SPI 9.14). The rest stay where they are.
+     *
      * @param array<string, array<string, mixed>> $attackers
      */
-    private function advanceIntoVacatedHex(GameState $state, array $attackers, string $targetHex, bool $shouldAdvance): bool
+    private function advanceIntoVacatedHex(GameState $state, MapGraph $map, DataLoader $data, array $attackers, string $targetHex, bool $shouldAdvance): bool
     {
         if (!$shouldAdvance) {
             return false;
         }
         $moved = false;
         $advSide = null;
+        $info = $map->hex($targetHex);
+        $terrain = ($info['settlement'] ?? null) === 'major-city' ? 'major-city' : (string) ($info['terrain'] ?? 'clear');
+        $ceiling = 6.0;
+        foreach ($data->table('terrain-effects', true)['rows'] ?? [] as $row) {
+            if (($row['kind'] ?? '') === 'hex' && ($row['terrain'] ?? '') === $terrain) {
+                $ceiling = (float) ($row['stacking'] ?? 6);
+            }
+        }
         foreach (array_keys($attackers) as $aid) {
             $au = $state->unit($aid);
             if ($au !== null && ($au['status'] ?? '') === 'active') {
-                $au['hex'] = $targetHex;
-                $au['engaged'] = false;
-                $state->setUnit($aid, $au);
+                $state->setUnit($aid, ['hex' => $targetHex, 'engaged' => false] + $au);
+                if ($state->stackingPointsInHex($targetHex, (string) $au['side'], false, $map) > $ceiling + 1e-6) {
+                    $state->setUnit($aid, $au);
+                    continue;
+                }
                 $moved = true;
                 $advSide = (string) ($au['side'] ?? $advSide);
             }

@@ -38,6 +38,9 @@ final class OperationalPlanner
     /** Maximum total reserved units allowed per side at any time (never freeze whole armies!). */
     private const int MAX_RESERVES_PER_SIDE = 4;
 
+    /** Below this cohesion a morale roll can surrender the whole force (§17.2). */
+    private const int LOWEST_SAFE_COHESION = -6;
+
     /** @var array<string, array<string, float>> Truck CP to every reachable hex, by origin. */
     private array $truckCostCache = [];
 
@@ -1352,8 +1355,9 @@ final class OperationalPlanner
             }
 
             $currentDist = $this->minDistanceToAny($map, $curHex, $goalHexes);
-            $openPort = isset($enemyPortHexSet[$goalHexes[0]]) && !isset($visibleEnemies[$goalHexes[0]]);
-            if ($currentDist <= (($cutoffs || $pressPerimeter || $openPort) ? 0 : 1) && $posture !== 'withdraw' && !$isThirstyFoot) {
+            $openGoal = !isset($visibleEnemies[$goalHexes[0]]) && (isset($enemyPortHexSet[$goalHexes[0]])
+                || ($posture === 'offensive' && $goalHexes[0] === ($dir['schwerpunkt_hex'] ?? '')));
+            if ($currentDist <= (($cutoffs || $pressPerimeter || $openGoal) ? 0 : 1) && $posture !== 'withdraw' && !$isThirstyFoot) {
                 continue;
             }
 
@@ -1380,7 +1384,8 @@ final class OperationalPlanner
                 if (!$allowExcessCp && (int) ($moveInfo['excess_cp'] ?? 0) > 0) {
                     continue;
                 }
-                if ((int) ($moveInfo['excess_cp'] ?? 0) > 4) {
+                // Each excess CP costs a cohesion level (§6.21), so forced marches stop before units are worn out.
+                if ((int) ($moveInfo['excess_cp'] ?? 0) > min(4, max(0, (int) ($u['cohesion'] ?? 0) - self::LOWEST_SAFE_COHESION))) {
                     continue;
                 }
                 // Avoid fuel-short moves in full logistics
@@ -1401,7 +1406,7 @@ final class OperationalPlanner
                 }
 
                 $destDist = $this->minDistanceToAny($map, $destHex, $goalHexes);
-                if ($phase === 'stockpile' && $destDist < 2 && !$isThirstyFoot && !$openPort) {
+                if ($phase === 'stockpile' && $destDist < 2 && !$isThirstyFoot && !$openGoal) {
                     continue;
                 }
                 $progress = $currentDist - $destDist;
@@ -1582,33 +1587,49 @@ final class OperationalPlanner
         if (isset($barrageByHex[$focusHex])) {
             $barrageKeys = array_unique([$focusHex, ...$barrageKeys]);
         }
+        // Commit the strongest units first. No strength point may be used twice in a segment (§11.0, §15.1).
+        $strongestFirst = static function (array $ids, string $rating, array $used) use ($state): array {
+            $points = [];
+            foreach ($ids as $id) {
+                $u = $state->unit($id);
+                $value = $state->unitStrength($id) * (int) ($u['ratings'][$rating] ?? 0);
+                if (($u['status'] ?? '') === 'active' && !isset($used[$id]) && $value > 0) {
+                    $points[$id] = $value;
+                }
+            }
+            arsort($points);
+            return $points;
+        };
         $barragedHexes = [];
+        $fired = [];
         foreach ($barrageKeys as $targetHex) {
             $firerIds = $barrageByHex[$targetHex];
             $enemies = $state->enemyUnitsInHex($targetHex, $side);
             if ($enemies === []) {
                 continue;
             }
-            $validFirers = array_values(array_filter(
-                $firerIds,
-                static fn (string $id): bool => ($state->unit($id)['status'] ?? '') === 'active'
-            ));
+            $validFirers = array_slice(array_keys($strongestFirst($firerIds, 'barrage', $fired)), 0, 5);
             if ($validFirers === []) {
                 continue;
             }
             $res = $run([
                 'type' => 'attack_barrage',
                 'side' => $side,
-                'unit_ids' => array_slice($validFirers, 0, 5),
+                'unit_ids' => $validFirers,
                 'target_hex' => $targetHex,
             ]);
             if (!empty($res['ok'])) {
+                $fired += array_flip($validFirers);
                 $barragedHexes[$targetHex] = true;
             }
         }
 
         // 2b. Anti-Armour Fire (§14) against hexes containing enemy armor/mechanized targets
+        $assigned = [];
         ksort($aaByHex);
+        if (isset($aaByHex[$focusHex])) {
+            $aaByHex = [$focusHex => $aaByHex[$focusHex]] + $aaByHex;
+        }
         foreach ($aaByHex as $targetHex => $attIds) {
             $enemies = $state->enemyUnitsInHex($targetHex, $side);
             if ($enemies === []) {
@@ -1624,19 +1645,24 @@ final class OperationalPlanner
             if (!$hasArmoredTarget) {
                 continue;
             }
-            $validAtt = array_values(array_filter(
-                $attIds,
-                static fn (string $id): bool => ($state->unit($id)['status'] ?? '') === 'active'
-            ));
+            // Units that assault better than they shoot are kept for the close assault.
+            $gunners = array_filter($attIds, static function (string $id) use ($state): bool {
+                $ratings = $state->unit($id)['ratings'] ?? [];
+                return ($ratings['anti_armour'] ?? 0) > ($ratings['close_assault_offence'] ?? 0);
+            });
+            $validAtt = array_keys($strongestFirst($gunners, 'anti_armour', $assigned));
             if ($validAtt === []) {
                 continue;
             }
-            $run([
+            $res = $run([
                 'type' => 'attack_anti_armor',
                 'side' => $side,
-                'unit_ids' => array_slice($validAtt, 0, 4),
+                'unit_ids' => $validAtt,
                 'target_hex' => $targetHex,
             ]);
+            if (!empty($res['ok'])) {
+                $assigned += array_flip($validAtt);
+            }
         }
 
         // 2c. Close Assaults (§15): prioritize barraged targets, enemy ports, and strongest odds (up to 8 assaults/phase)
@@ -1663,32 +1689,6 @@ final class OperationalPlanner
                 continue;
             }
 
-            $storm = ($axis === 'fortress_storm' || $dir['assault_doctrine'] === 'fortress_storm' || ($side === 'cw' && $posture === 'offensive' && $targetHex === 'C4807'))
-                && isset($enemyPortSet[$targetHex], $barragedHexes[$targetHex]);
-            $validAtt = [];
-            $attRaw = 0;
-            foreach ($attIds as $aid) {
-                $au = $state->unit($aid);
-                if ($au === null || ($au['status'] ?? '') !== 'active' || !empty($au['dehydrated'])) {
-                    continue;
-                }
-                if ((float) ($au['supplies']['ammo'] ?? 0.0) <= 0.0 && !empty($state->rulesOptions()['full_logistics'])) {
-                    continue;
-                }
-                $sp = $state->unitStrength($aid);
-                $off = (int) ($au['ratings']['close_assault_offence'] ?? 0);
-                if ($sp > 0 && $off > 0) {
-                    $validAtt[] = $aid;
-                    $attRaw += $sp * $off;
-                    if (count($validAtt) >= ($storm ? 8 : 5)) {
-                        break;
-                    }
-                }
-            }
-            if ($validAtt === [] || $attRaw <= 0) {
-                continue;
-            }
-
             // Estimate defender strength using FoW-visible info (pinned status / spotted class)
             $defEst = 0;
             $allPinned = true;
@@ -1699,6 +1699,26 @@ final class OperationalPlanner
                 $estSp = (int) ($eu['strength_points'] ?? 4);
                 $estDef = (int) ($eu['ratings']['close_assault_defence'] ?? 2);
                 $defEst += max(2, $estSp * max(1, $estDef));
+            }
+
+            // The main effort gets every unit in reach; elsewhere three to one is enough.
+            $validAtt = [];
+            $attRaw = 0;
+            foreach ($strongestFirst($attIds, 'close_assault_offence', $assigned) as $aid => $points) {
+                if ($targetHex !== $focusHex && $attRaw >= $defEst * 3) {
+                    break;
+                }
+                if ((int) ($state->unit($aid)['cohesion'] ?? 0) < self::LOWEST_SAFE_COHESION) {
+                    continue;
+                }
+                if (!empty($state->rulesOptions()['full_logistics']) && (float) ($state->unit($aid)['supplies']['ammo'] ?? 0.0) <= 0.0) {
+                    continue;
+                }
+                $validAtt[] = $aid;
+                $attRaw += $points;
+            }
+            if ($validAtt === []) {
+                continue;
             }
 
             $isEnemyPort = isset($enemyPortSet[$targetHex]);
@@ -1713,6 +1733,10 @@ final class OperationalPlanner
             }
             if ($dir['assault_doctrine'] === 'armored_flank' && $isEnemyPort && !$wasBarraged) {
                 $effectiveMinRatio = max(2.5, $effectiveMinRatio);
+            }
+            // An ordered main attack goes in on any clear advantage. A human's own odds still stand.
+            if ($targetHex === $focusHex && $posture === 'offensive' && empty($dir['human_issued'])) {
+                $effectiveMinRatio = min(1.25, $effectiveMinRatio);
             }
 
             if ($isEnemyPort && ($dir['sector_threats'][$targetHex] ?? 0) >= 8 && !$wasBarraged) {
@@ -1735,6 +1759,7 @@ final class OperationalPlanner
                     ],
                 ]);
                 if (!empty($res['ok'])) {
+                    $assigned += array_flip($validAtt);
                     $assaultsDone++;
                 }
             }

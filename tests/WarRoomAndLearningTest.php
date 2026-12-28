@@ -132,7 +132,7 @@ try {
 
     $state = GameState::fromScenario($data, 'campaign-game', ['seed' => 42]);
     $old = [];
-    unset($order['human_issued'], $order['human_intent'], $order['order_id']);
+    unset($order['human_issued'], $order['human_intent'], $order['order_id'], $order['posture']);
     foreach ([25 => 'stockpile', 26 => 'breakthrough', 27 => 'exploit', 29 => 'consolidate_port'] as $turn => $expected) {
         $state->setTurn($turn);
         if ($turn === 27) {
@@ -142,6 +142,10 @@ try {
         }
         $old = SimulationRunner::campaignOrder($state, 'cw', $old, $order, []);
         $check($old['campaign_phase'] === $expected, $expected);
+    }
+    foreach (['offensive' => 'breakthrough', 'defensive' => 'stockpile', 'withdraw' => 'stockpile'] as $posture => $expected) {
+        $old = SimulationRunner::campaignOrder($state, 'cw', $old, compact('posture') + $order, []);
+        $check($old['posture'] === $posture && $old['campaign_phase'] === $expected, "Commander orders $posture");
     }
     $arr = $state->toArray();
     $arr['units'] = [];
