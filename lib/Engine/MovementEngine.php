@@ -407,12 +407,15 @@ final class MovementEngine
 
         // Recursively check attached children/grandchildren for dehydration (§52.51) or pasta CPA cap (§52.6)
         $attachedRecursive = $this->collectAttachedRecursive($state, $unitId);
-        $pastaCapped = ((int) ($unit['pasta_cpa_capped_turn'] ?? -1) === $state->turn());
+        // §51.23: units on half rations share the pasta cap and may not close with the enemy.
+        $halfRations = !empty($unit['half_rations']);
+        $pastaCapped = $halfRations || (int) ($unit['pasta_cpa_capped_turn'] ?? -1) === $state->turn();
         foreach ($attachedRecursive as $sub) {
             if (!empty($sub['dehydrated']) && (in_array((string) ($sub['unit_class'] ?? ''), ['armor', 'gun', 'truck'], true) || !empty($sub['motorized']))) {
                 return [];
             }
-            if ((int) ($sub['pasta_cpa_capped_turn'] ?? -1) === $state->turn()) {
+            $halfRations = $halfRations || !empty($sub['half_rations']);
+            if ($halfRations || (int) ($sub['pasta_cpa_capped_turn'] ?? -1) === $state->turn()) {
                 $pastaCapped = true;
             }
         }
@@ -506,6 +509,11 @@ final class MovementEngine
 
                 // Non-combat unit may never voluntarily enter unoccupied enemy-controlled hex (SPI 10.29)
                 if ($isNonCombat && !$isRaider && $nextInZoc) {
+                    continue;
+                }
+
+                // Units on half rations may not move into an enemy ZOC (SPI 51.23)
+                if ($halfRations && $nextInZoc) {
                     continue;
                 }
 
@@ -733,16 +741,23 @@ final class MovementEngine
 
         // Recursively collect attached children/grandchildren and check dehydration (§52.51) & pasta cap (§52.6)
         $attachedRecursive = $this->collectAttachedRecursive($state, $unitId);
-        $pastaCapped = ((int) ($unit['pasta_cpa_capped_turn'] ?? -1) === $state->turn());
+        // §51.23: units on half rations share the pasta cap and may not close with the enemy.
+        $halfRations = !empty($unit['half_rations']);
+        $pastaCapped = $halfRations || (int) ($unit['pasta_cpa_capped_turn'] ?? -1) === $state->turn();
         if (!$involuntary) {
             foreach ($attachedRecursive as $subId => $subUnit) {
                 if (!empty($subUnit['dehydrated']) && (in_array((string) ($subUnit['unit_class'] ?? ''), ['armor', 'gun', 'truck'], true) || !empty($subUnit['motorized']))) {
                     return ['ok' => false, 'error' => "Cannot move {$unit['name']}: attached unit {$subUnit['name']} ({$subId}) is dehydrated (§52.51).", 'hex' => $startHex, 'cp_spent' => 0.0, 'excess_cp' => 0, 'breakdown' => [], 'events' => []];
                 }
-                if ((int) ($subUnit['pasta_cpa_capped_turn'] ?? -1) === $state->turn()) {
+                $halfRations = $halfRations || !empty($subUnit['half_rations']);
+                if ($halfRations || (int) ($subUnit['pasta_cpa_capped_turn'] ?? -1) === $state->turn()) {
                     $pastaCapped = true;
                 }
             }
+        }
+
+        if ($halfRations && !$involuntary && !$isReaction && in_array(true, array_column($steps, 'enters_zoc'), true)) {
+            return ['ok' => false, 'error' => 'Units on half rations may not move into an enemy ZOC [SPI 51.23].', 'hex' => $startHex, 'cp_spent' => 0.0, 'excess_cp' => 0, 'breakdown' => [], 'events' => []];
         }
 
         // Non-motorized 150% voluntary CPA cap (SPI 8.17) & Italian pasta base CPA cap (SPI 52.6)
@@ -753,7 +768,7 @@ final class MovementEngine
 
         if (!$involuntary && !$isReaction && !$isReserveI && $pastaCapped) {
             if ($prevCpUsed + $actualCpSpent > $effCpa + 1e-6) {
-                return ['ok' => false, 'error' => "Italian unit without Pasta Water Point cannot voluntarily exceed base CPA ({$effCpa}) [SPI 52.6].", 'hex' => $startHex, 'cp_spent' => 0.0, 'excess_cp' => 0, 'breakdown' => [], 'events' => []];
+                return ['ok' => false, 'error' => "Unit on half rations or without its Pasta Water Point cannot voluntarily exceed base CPA ({$effCpa}) [SPI 51.23, 52.6].", 'hex' => $startHex, 'cp_spent' => 0.0, 'excess_cp' => 0, 'breakdown' => [], 'events' => []];
             }
         }
 

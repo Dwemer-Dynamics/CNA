@@ -691,6 +691,20 @@ final class LogisticsEngine
         if (!isset($arr['units']) || !is_array($arr['units'])) {
             $arr['units'] = [];
         }
+        // §51.23: a hex whose dumps cannot cover full rations puts its units on half, so everybody eats.
+        $hexShortfall = [];
+        foreach ($arr['units'] as $unit) {
+            $hex = (string) ($unit['hex'] ?? '');
+            $uType = strtolower((string) ($unit['unit_type'] ?? ''));
+            if ($hex === '' || $uType === 'commander'
+                || in_array((string) ($unit['status'] ?? ''), ['eliminated', 'withdrawn', 'reinforcement', 'surrendered'], true)) {
+                continue;
+            }
+            $full = in_array($uType, ['hq', 'engineer'], true) ? 1.0 : max(1.0, (int) ($unit['strength_points'] ?? 0) * 4.0);
+            $hexShortfall[$hex] = ($hexShortfall[$hex] ?? -$this->hexDumpSupply($arr, $hex, 'stores'))
+                + max(0.0, $full - (float) ($unit['supplies']['stores'] ?? 0.0));
+        }
+
         foreach ($arr['units'] as $uid => &$unit) {
             $hex = (string) ($unit['hex'] ?? '');
             if ($hex === '' || in_array((string) ($unit['status'] ?? ''), ['eliminated', 'withdrawn', 'reinforcement', 'surrendered'], true)) {
@@ -717,17 +731,18 @@ final class LogisticsEngine
                 continue;
             }
 
-            $isHalfRation = in_array($uid, $halfRationUnitIds, true);
+            $availDump = $this->hexDumpSupply($arr, $hex, 'stores');
+            $availUnit = (float) ($unit['supplies']['stores'] ?? 0.0);
+            $isHalfRation = false;
 
             if (in_array($uType, ['hq', 'engineer'], true)) {
                 $needed = 1.0;
             } else {
+                $isHalfRation = in_array($uid, $halfRationUnitIds, true)
+                    || (($hexShortfall[$hex] ?? 0.0) > 1e-6 && $availUnit + 1e-6 < $sp * 4.0);
                 $rate = $isHalfRation ? 2.0 : 4.0;
                 $needed = max(1.0, $sp * $rate);
             }
-
-            $availDump = $this->hexDumpSupply($arr, $hex, 'stores');
-            $availUnit = (float) ($unit['supplies']['stores'] ?? 0.0);
 
             if (($availDump + $availUnit) + 1e-6 >= $needed) {
                 $rem = $needed;
@@ -2000,11 +2015,11 @@ final class LogisticsEngine
 
         // Stamp unloaded CP on the dump to enforce §53.25 Leapfrogging Ban for the rest of this OpStage!
         $stageKey = ($arr['turn'] ?? 1) . ':' . ($arr['opstage'] ?? 1);
+        $stampedCp = ($arr['logistics']['dumps'][$targetDumpId]['unloaded_stage'] ?? '') === $stageKey
+            ? (float) ($arr['logistics']['dumps'][$targetDumpId]['unloaded_cp_used'] ?? 0.0)
+            : 0.0;
         $arr['logistics']['dumps'][$targetDumpId]['unloaded_stage'] = $stageKey;
-        $arr['logistics']['dumps'][$targetDumpId]['unloaded_cp_used'] = max(
-            (float) ($arr['logistics']['dumps'][$targetDumpId]['unloaded_cp_used'] ?? 0.0),
-            $newCpaUsed
-        );
+        $arr['logistics']['dumps'][$targetDumpId]['unloaded_cp_used'] = max($stampedCp, $newCpaUsed);
         $arr['logistics']['dumps'][$targetDumpId]['unloaded_origin_cpa'] = $extendedCpa;
         $arr['logistics']['convoys'][$convoyId]['cpa_used'] = $newCpaUsed;
 
@@ -2238,6 +2253,13 @@ final class LogisticsEngine
         $arr = self::readState($state);
         $turn = (int) ($arr['turn'] ?? 1);
         $events = [];
+
+        // Coastal traffic of the previous stage must not count against this Game-Turn's convoys.
+        foreach ($arr['logistics']['ports'] ?? [] as $pid => $port) {
+            if (($port['side'] ?? '') === 'axis') {
+                $arr['logistics']['ports'][$pid]['tonnage_used_this_turn'] = 0.0;
+            }
+        }
 
         // 1. Check Bizerta activation from GT 35 (§55.17: 2d6 == 12)
         if ($turn >= 35 && empty($arr['logistics']['shipping']['bizerta_open'])) {
@@ -2499,9 +2521,21 @@ final class LogisticsEngine
             ? 25
             : $map->distance((string) $fromPort['hex'], (string) $toPort['hex']);
         $cpTotal = 5 + $dist + 5; // 5 CP load + sea hexes + 5 CP unload (§56.32)
-        if ($cpTotal > 50) {
-            return ['ok' => false, 'events' => [], 'error' => "Coastal voyage requires {$cpTotal} CP (exceeds CPA 50, §56.31)."];
+        $stageKey = ($arr['turn'] ?? 1) . ':' . ($arr['opstage'] ?? 1);
+        $sailed = $arr['logistics']['shipping']['coastal_cp'][$shipSpec['id']] ?? [];
+        $cpSailed = $cpTotal + (($sailed['stage'] ?? '') === $stageKey ? (float) $sailed['cp'] : 0.0);
+        if ($cpSailed > 50) {
+            return ['ok' => false, 'events' => [], 'error' => "Coastal voyage requires {$cpSailed} CP this OpStage (exceeds CPA 50, §56.31)."];
         }
+        // §55.3: port capacity covers everything loaded or unloaded there in the OpStage
+        foreach ([$fromPortId => $fromPort, $toPortId => $toPort] as $pid => $port) {
+            $portTons = (float) ($port['tonnage_used_this_turn'] ?? 0.0) + $tons;
+            if (($port['hex'] ?? '') !== 'tripoli' && $portTons > $this->effectivePortTonnage($port, $data) + 1e-6) {
+                return ['ok' => false, 'events' => [], 'error' => "Port {$pid} cannot handle {$portTons}t this OpStage (§55.3)."];
+            }
+            $arr['logistics']['ports'][$pid]['tonnage_used_this_turn'] = $portTons;
+        }
+        $arr['logistics']['shipping']['coastal_cp'][$shipSpec['id']] = ['stage' => $stageKey, 'cp' => $cpSailed];
 
         $fromHex = (string) $fromPort['hex'];
         if (!$this->isUnlimitedSupplyLocation($arr, $fromHex, 'axis')) {

@@ -38,6 +38,12 @@ final class OperationalPlanner
     /** Maximum total reserved units allowed per side at any time (never freeze whole armies!). */
     private const int MAX_RESERVES_PER_SIDE = 4;
 
+    /** @var array<string, array<string, float>> Truck CP to every reachable hex, by origin. */
+    private array $truckCostCache = [];
+
+    /** @var array<string, array<string, float>> Truck CP to each passable neighbour. */
+    private array $truckEdges = [];
+
     public function __construct(
         ?MovementEngine $movement = null,
         ?CombatEngine $combat = null,
@@ -743,18 +749,19 @@ final class OperationalPlanner
         $this->drawWaterForNeedyUnits($state, $data, $map, $side, $run, 60);
 
         // 2. Resupply needy units stacked with or adjacent to a friendly real dump (guarded for CommandDispatcher support)
-        $this->resupplyNeedyUnits($state, $data, $map, $side, $run, 50);
+        $this->resupplyNeedyUnits($state, $data, $map, $side, $run, 200);
 
-        // 3. Ensure each side operates up to 5 active supply convoys when rear hubs have supplies
-        $this->ensureActiveConvoys($state, $data, $map, $side, $run);
+        // 3. A side whose convoys are all lost forms new ones
+        $this->ensureActiveConvoys($state, $map, $side, $run);
 
-        // 4. Free-CP convoy pre-loading in Organisation phase at rear dumps/ports (§53.24)
+        // 4. Free-CP convoy loading and unloading in the Organisation phase (§53.24)
         $priority = match ($dir['ration_policy']) {
             'fuel_to_armour' => 'fuel',
             'water_and_pasta_first' => 'water',
             default => 'stores',
         };
-        $this->loadIdleConvoys($state, $data, $map, $side, $priority, true, $run);
+        $this->runConvoys($state, $data, $map, $side, $dir, $priority, true, $run);
+        $this->resupplyNeedyUnits($state, $data, $map, $side, $run, 200);
 
         // 5. Unparalyze healthy Division/Brigade HQs blocked by a single dehydrated motorized subordinate (§19.4, §52.51)
         $this->detachParalyzingSubordinates($state, $side, $run);
@@ -1734,57 +1741,67 @@ final class OperationalPlanner
         }
     }
 
-    private function planAxisCoastalShipping(GameState $state, DataLoader $data, MapGraph $map, callable $run): void
+    /**
+     * Sails every coastal ship with whatever the troops around an open port lack most (§56.3).
+     *
+     * @param array<string, mixed> $dir
+     */
+    private function planAxisCoastalShipping(GameState $state, DataLoader $data, MapGraph $map, array $dir, callable $run): void
     {
         if (!CommandDispatcher::isCommandAllowedInPhase('coastal_ship_move', $state->phase())) {
             return;
         }
-        $ports = $state->logistics()['ports'] ?? [];
-        $ships = $data->table('axis-coastal-ships')['rows'];
         $weights = $data->table('equivalent-weights')['supply_tons'];
-        $voyages = 0;
-        foreach (['tobruk', 'bardia', 'derna', 'benghazi'] as $to) {
-            $port = $ports[$to] ?? [];
-            if (($port['side'] ?? '') !== 'axis' || $this->logistics->effectivePortTonnage($port, $data) <= 0) {
-                continue;
+        ['target' => $target, 'need' => $need, 'surplus' => $surplus] = $this->assessSupplyPosition($state, $map, 'axis', $dir);
+
+        // Main ports want a reserve; every port wants the shortages of the positions its trucks can reach first.
+        // Naval convoys already land at Tripoli and Bizerta.
+        $mainPorts = array_column($data->table('port-capacity')['rows'], 'max_tons', 'port');
+        $legs = [];
+        $wants = [];
+        foreach ($state->logistics()['ports'] ?? [] as $id => $port) {
+            if (($port['side'] ?? '') === 'axis' && !in_array($id, ['tripoli', 'bizerta'], true)
+                && $this->logistics->effectivePortTonnage($port, $data) > 0) {
+                $legs[$id] = $this->truckCosts($map, $port['hex']);
+                $wants[$id] = isset($mainPorts[$id]) ? ['stores' => 300.0, 'fuel' => 600.0, 'ammo' => 60.0]
+                    : ['stores' => 0.0, 'fuel' => 0.0, 'ammo' => 0.0];
             }
-            foreach (['fuel' => 600, 'stores' => 150] as $type => $target) {
-                $dumps = $state->logistics()['dumps'] ?? [];
-                $need = $target - ($dumps['port:' . $to][$type] ?? 0);
-                if ($need <= 0 || !isset($ships[$voyages])) {
-                    continue;
-                }
-                $ship = $ships[$voyages];
-                [$num, $den] = array_pad(explode('/', (string) $weights[$type]), 2, 1);
-                foreach (['tripoli', 'benghazi', 'derna'] as $from) {
-                    if ($from === $to || ($ports[$from]['side'] ?? '') !== 'axis'
-                        || ($from === 'derna' && $to === 'benghazi')) {
-                        continue;
-                    }
-                    $hex = $ports[$from]['hex'];
-                    $distance = $hex === 'tripoli' ? 25 : $map->distance($hex, $port['hex']);
-                    if (5 + $distance + 5 > 50) {
-                        continue;
-                    }
-                    $stock = $hex === 'tripoli' ? INF : 0;
-                    foreach ($dumps as $dump) {
-                        if (($dump['hex'] ?? '') === $hex && ($dump['side'] ?? '') === 'axis'
-                            && ($dump['type'] ?? 'real') !== 'dummy') {
-                            $stock += $dump[$type] ?? 0;
-                        }
-                    }
-                    $points = min($need, $stock, floor($ship['capacity_tons'] * $den / $num));
-                    if ($points <= 0) {
-                        continue;
-                    }
-                    $run(['type' => 'coastal_ship_move', 'side' => 'axis', 'ship_id' => $ship['id'],
-                        'from_port' => $from, 'to_port' => $to, 'supply_type' => $type, 'points' => $points]);
-                    if (++$voyages === 2) {
-                        return;
-                    }
-                    break;
+        }
+        foreach ($need as $hex => $amounts) {
+            $reach = array_filter(array_map(static fn (array $costs): ?float => $costs[$hex] ?? null, $legs), 'is_float');
+            if ($reach !== []) {
+                $id = array_search(min($reach), $reach, true);
+                foreach ($wants[$id] as $type => $_) {
+                    $wants[$id][$type] += $amounts[$type] + 0.5 * $target[$hex][$type];
                 }
             }
+        }
+
+        foreach ($data->table('axis-coastal-ships')['rows'] as $ship) {
+            $best = null;
+            $bestScore = 0.0;
+            foreach ($wants as $to => $wanted) {
+                $port = $state->logistics()['ports'][$to];
+                $tons = min($ship['capacity_tons'], $this->logistics->effectivePortTonnage($port, $data)
+                    - (float) ($port['tonnage_used_this_turn'] ?? 0.0));
+                foreach ($wanted as $type => $points) {
+                    [$num, $den] = array_pad(explode('/', (string) $weights[$type]), 2, 1);
+                    $gap = $points - ($surplus[$port['hex']][$type] ?? 0.0);
+                    if ($gap < 1.0) {
+                        continue;
+                    }
+                    $cargo = floor(min($gap, $tons * $den / $num));
+                    $score = ($type === 'ammo' ? 0.7 : 1.0) * ($gap / $points) * ($cargo * $num / $den);
+                    if ($cargo >= 1.0 && $score > $bestScore) {
+                        [$best, $bestScore] = [['to_port' => $to, 'supply_type' => $type, 'points' => $cargo], $score];
+                    }
+                }
+            }
+            if ($best === null) {
+                return;
+            }
+            $run(['type' => 'coastal_ship_move', 'side' => 'axis', 'ship_id' => $ship['id'], 'from_port' => 'tripoli'] + $best);
+            $wants[$best['to_port']][$best['supply_type']] -= $best['points'];
         }
     }
 
@@ -1938,8 +1955,7 @@ final class OperationalPlanner
     }
 
     /**
-     * Plans truck convoy loading, road/track movement toward forward units/dumps, unloading
-     * (strictly obeying §53.25 leapfrogging ban & dump capacity), and forward dump creation.
+     * Chooses the stage's supply focus, then runs truck convoys, forward dumps, resupply and coastal ships.
      *
      * @param array<string, mixed> $dir
      */
@@ -1966,280 +1982,17 @@ final class OperationalPlanner
         if (!empty($dir['human_issued'])) {
             $supplyPriority = $dir['supply_priority'];
         }
-        // 0. Form additional convoys (up to 3 active per side) if rear hubs have supplies
-        $this->ensureActiveConvoys($state, $data, $map, $side, $run);
+        $this->ensureActiveConvoys($state, $map, $side, $run);
+        $this->runConvoys($state, $data, $map, $side, $dir, $supplyPriority, false, $run);
 
-        // 1. Load empty convoys sitting at friendly rear dumps / ports (skip leapfrog-locked dumps!)
-        $this->loadIdleConvoys($state, $data, $map, $side, $supplyPriority, false, $run, $focus);
-
-        // 2. Active multi-convoy shuttles: empty convoys return to rear hubs to reload; loaded convoys deliver to frontline!
-        $convoys = $state->logistics()['convoys'] ?? [];
-        ksort($convoys);
-        $stageKey = $state->turn() . ':' . $state->opstage();
-
-        // Find forward friendly combat unit hexes needing supply (strongly prioritize dehydrated / Italian pasta §52.6!)
-        $needyHexes = [];
-        foreach ($state->units() as $u) {
-            if (($u['side'] ?? '') !== $side || empty($u['hex']) || ($u['status'] ?? '') !== 'active') {
-                continue;
-            }
-            $need = 0.0;
-            $water = (float) ($u['supplies']['water'] ?? 0.0);
-            $fuel = (float) ($u['supplies']['fuel'] ?? 0.0);
-            $stores = (float) ($u['supplies']['stores'] ?? 0.0);
-            $ammo = (float) ($u['supplies']['ammo'] ?? 0.0);
-            if (!empty($u['dehydrated'])) {
-                $need += $focus === 'emergency_water_pasta' ? 75.0 : 35.0;
-            }
-            if (($u['nation'] ?? '') === 'it' && ($u['pasta_fed'] ?? true) === false) {
-                $need += $focus === 'emergency_water_pasta' ? 70.0 : 30.0;
-            }
-            if ($focus === 'armored_fuel_push' && $fuel < 12 && (($u['unit_class'] ?? '') === 'armor'
-                || in_array($u['unit_type'] ?? '', ['tank', 'recce'], true))) {
-                $need += 45.0;
-            }
-            if ($water < 10.0) {
-                $need += 14.0;
-            }
-            if (!empty($u['motorized']) && $fuel < 10.0) {
-                $need += 14.0;
-            }
-            if ($stores < 10.0 || (int) ($u['unfed_turns'] ?? 0) > 0) {
-                $need += 10.0;
-            }
-            if ((float) ($u['supplies'][$supplyPriority] ?? 0.0) < 12.0) {
-                $need += 8.0;
-            }
-            if ($ammo < 4.0 && $state->isCombatUnit($u)) {
-                $need += 6.0;
-            }
-            if ($need > 0.0) {
-                $h = (string) $u['hex'];
-                $needyHexes[$h] = max($needyHexes[$h] ?? 0.0, $need);
-            }
-        }
-        if ($focus === 'armored_fuel_push') {
-            foreach ($filtered['logistics']['ports'] ?? [] as $port) {
-                $hex = $port['hex'] ?? '';
-                if (($port['side'] ?? '') === $side && $map->hasHex($hex) && !str_starts_with($hex, 'M')
-                    && !$this->isUnlimitedHub($state, $hex, $side) && $this->hexDumpFuel($state, $hex) < 12) {
-                    $needyHexes[$hex] = ($needyHexes[$hex] ?? 0) + 32.0;
-                }
-            }
-        }
-        foreach ($dir['recent_port_captures'] ?? [] as $hex => $_) {
-            if ($state->unitsInHex($hex, $side) && $this->hexDumpFuel($state, $hex) < 20) {
-                $needyHexes[$hex] = 90;
-            }
-        }
-        if (($dir['campaign_phase'] ?? '') === 'stockpile' && !empty($dir['schwerpunkt_hex'])) {
-            foreach ($filtered['units'] as $u) {
-                $hex = $u['hex'] ?? '';
-                if ($u['side'] === $side && $map->hasHex($hex) && $map->distance($hex, $dir['schwerpunkt_hex']) <= 3) {
-                    $needyHexes[$hex] = max(60, $needyHexes[$hex] ?? 0);
-                }
-            }
-        }
-        $unsafe = array_filter($dir['sector_threats'] ?? [], static fn ($heat) => $heat >= 8);
-        arsort($needyHexes);
-        $targetHexList = array_keys($needyHexes);
-
-        // Identify stocked rear source hubs (ports / railhead / dumps with >= 40 total supplies and not leapfrog-locked)
-        $rearHubHexes = $this->findStockedSupplyHubHexes($state, $map, $side, $stageKey);
-
-        $truckSpecs = $this->indexTruckSpecs($data);
-        $weather = $state->weather();
-
-        foreach ($convoys as $cid => $convoy) {
-            $convoy = $state->logistics()['convoys'][$cid] ?? $convoy;
-            if (($convoy['side'] ?? '') !== $side || ($convoy['status'] ?? 'active') === 'abandoned') {
-                continue;
-            }
-            $avoid = empty($convoy['escort']) ? $unsafe : [];
-            $curHex = (string) ($convoy['hex'] ?? '');
-            if ($curHex === '' || !$map->hasHex($curHex)) {
-                continue;
-            }
-
-            $cargo = $convoy['cargo'] ?? ['fuel' => 0.0, 'water' => 0.0, 'ammo' => 0.0, 'stores' => 0.0];
-            $totalCargo = (float) ($cargo['fuel'] ?? 0) + (float) ($cargo['water'] ?? 0) + (float) ($cargo['ammo'] ?? 0) + (float) ($cargo['stores'] ?? 0);
-
-            $extendedCpa = $this->convoyExtendedCpa($convoy);
-            $cpaUsed = (float) ($convoy['cpa_used'] ?? 0.0);
-            $remCpa = $extendedCpa - $cpaUsed;
-
-            // Compute fuel burn rate & round-trip fuel reserve (6 movement blocks = 30 CP!) so convoys never strand dry in the desert
-            $fuelRate = 0.0;
-            foreach (['light', 'medium', 'heavy'] as $cls) {
-                $fuelRate += (int) ($convoy['trucks'][$cls] ?? 0) * (float) ($truckSpecs[$cls]['fuel_consumption'] ?? 1.0);
-            }
-            $returnFuelReserve = $fuelRate > 0.0 ? max(10.0, ceil($fuelRate * 6.0)) : 0.0;
-            $nonFuelCargo = (float) ($cargo['water'] ?? 0.0) + (float) ($cargo['ammo'] ?? 0.0) + (float) ($cargo['stores'] ?? 0.0);
-            $deliverableFuel = max(0.0, (float) ($cargo['fuel'] ?? 0.0) - $returnFuelReserve);
-            $needsReturnToHub = ($nonFuelCargo < 1.0 && $deliverableFuel < 1.0);
-
-            // 2a. EMPTY / RETURNING CONVOY SHUTTLE: drive back to nearest stocked rear hub using reserved return fuel and reload!
-            if ($needsReturnToHub) {
-                if ($remCpa < 4.0 || $rearHubHexes === []) {
-                    continue;
-                }
-                $nearestHub = null;
-                $bestHubDist = MapGraph::DISCONNECTED_DISTANCE;
-                foreach ($rearHubHexes as $hubHex) {
-                    if ($hubHex === $curHex) {
-                        $nearestHub = null; // Already at a hub
-                        break;
-                    }
-                    $d = $map->distance($curHex, $hubHex);
-                    if ($d < $bestHubDist) {
-                        $bestHubDist = $d;
-                        $nearestHub = $hubHex;
-                    }
-                }
-                if ($nearestHub !== null) {
-                    $moveBudget = max(2.0, $remCpa - 2.0);
-                    $availFuel = (float) ($cargo['fuel'] ?? 0.0) + $this->hexDumpFuel($state, $curHex);
-                    if ($fuelRate > 0.0 && !empty($state->rulesOptions()['full_logistics']) && !$this->isUnlimitedHub($state, $curHex, $side)) {
-                        $maxFuelBlocks = (int) floor($availFuel / $fuelRate);
-                        $moveBudget = min($moveBudget, max(0.0, $maxFuelBlocks * 5.0));
-                    }
-                    if ($moveBudget >= 1.0) {
-                        $path = $this->findSafeConvoyStepPath($map, $curHex, $nearestHub, $moveBudget, $weather, $avoid);
-                        if (count($path) >= 2) {
-                            $moveRes = $run([
-                                'type' => 'convoy_move',
-                                'side' => $side,
-                                'convoy_id' => $cid,
-                                'path' => $path,
-                            ]);
-                            if (!empty($moveRes['ok'])) {
-                                // Try loading right away if we reached the hub with >= 2 CP left
-                                $this->loadIdleConvoys($state, $data, $map, $side, $supplyPriority, false, $run, $focus);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // 2b. LOADED CONVOY DELIVERY: drive toward nearest needy frontline hex
-            $destGoal = null;
-            $bestGoalScore = -1e9;
-            foreach (array_slice($targetHexList, 0, 12) as $tHex) {
-                if ($tHex === $curHex || !$map->hasHex($tHex)) {
-                    continue;
-                }
-                $d = $map->distance($curHex, $tHex);
-                if ($d >= MapGraph::DISCONNECTED_DISTANCE) {
-                    continue;
-                }
-                $score = ($needyHexes[$tHex] ?? 10.0) - ($d * 1.2);
-                if ($score > $bestGoalScore) {
-                    $bestGoalScore = $score;
-                    $destGoal = $tHex;
-                }
-            }
-
-            if ($destGoal !== null && $remCpa >= 4.0) {
-                $moveBudget = max(2.0, $remCpa - 2.0);
-                $availFuel = (float) ($cargo['fuel'] ?? 0.0) + $this->hexDumpFuel($state, $curHex);
-                if ($fuelRate > 0.0 && !empty($state->rulesOptions()['full_logistics']) && !$this->isUnlimitedHub($state, $curHex, $side)) {
-                    $maxFuelBlocks = (int) floor($availFuel / $fuelRate);
-                    $moveBudget = min($moveBudget, max(0.0, $maxFuelBlocks * 5.0));
-                }
-
-                if ($moveBudget >= 1.0) {
-                    $path = $this->findSafeConvoyStepPath($map, $curHex, $destGoal, $moveBudget, $weather, $avoid);
-                    if (count($path) >= 2) {
-                        $moveRes = $run([
-                            'type' => 'convoy_move',
-                            'side' => $side,
-                            'convoy_id' => $cid,
-                            'path' => $path,
-                        ]);
-                        if (!empty($moveRes['ok'])) {
-                            $convoy = $state->logistics()['convoys'][$cid] ?? $convoy;
-                            $curHex = (string) ($convoy['hex'] ?? $curHex);
-                            $cpaUsed = (float) ($convoy['cpa_used'] ?? $cpaUsed);
-                            $remCpa = $extendedCpa - $cpaUsed;
-                            $cargo = $convoy['cargo'] ?? $cargo;
-                        }
-                    }
-                }
-            }
-
-            // 2c. UNLOAD AT FORWARD CONSTRUCTED DUMP (creating a constructed dump first if needed so fuel/water aren't blocked by loose-dump 0 caps!)
-            if ($remCpa >= 2.0) {
-                $dumpId = $this->findConstructedDumpInHex($state, $side, $curHex);
-                $isNearNeedy = isset($needyHexes[$curHex]) || ($targetHexList !== [] && $this->minDistanceToAny($map, $curHex, array_slice($targetHexList, 0, 8)) <= 2);
-                $carryingFuelOrWater = ((float) ($cargo['fuel'] ?? 0.0) >= 1.0) || ((float) ($cargo['water'] ?? 0.0) >= 1.0);
-
-                if ($dumpId === null && $isNearNeedy && $carryingFuelOrWater) {
-                    $dumpId = $this->ensureConstructedDumpForConvoy($state, $data, $map, $side, $cid, $curHex, $cargo, $remCpa, $run);
-                    // Refresh convoy state after possible loose stores drop
-                    $convoy = $state->logistics()['convoys'][$cid] ?? $convoy;
-                    $cpaUsed = (float) ($convoy['cpa_used'] ?? $cpaUsed);
-                    $remCpa = $extendedCpa - $cpaUsed;
-                    $cargo = $convoy['cargo'] ?? $cargo;
-                }
-
-                if ($remCpa >= 2.0) {
-                    $unloadCargo = ['fuel' => 0.0, 'water' => 0.0, 'ammo' => 0.0, 'stores' => 0.0];
-                    $hasUnload = false;
-
-                    if ($dumpId !== null) {
-                        $dump = $state->logistics()['dumps'][$dumpId] ?? null;
-                        if ($dump !== null && ($dump['unloaded_stage'] ?? '') !== $stageKey) {
-                            $caps = $this->effectiveDumpCaps($data, $map, $dump, $curHex, true);
-                            foreach (['fuel', 'water', 'ammo', 'stores'] as $k) {
-                                $amt = (float) ($cargo[$k] ?? 0.0);
-                                $room = max(0.0, (float) ($caps[$k] ?? 0.0) - (float) ($dump[$k] ?? 0.0));
-                                // Always keep full round-trip return fuel reserve onboard if hex dump lacks fuel so convoy can shuttle back!
-                                if ($k === 'fuel' && $returnFuelReserve > 0.0 && !$this->isUnlimitedHub($state, $curHex, $side) && $this->hexDumpFuel($state, $curHex) < $returnFuelReserve) {
-                                    $amt = max(0.0, $amt - $returnFuelReserve);
-                                }
-                                $drop = floor(min($amt, $room));
-                                if ($drop >= 1.0) {
-                                    $unloadCargo[$k] = $drop;
-                                    $hasUnload = true;
-                                }
-                            }
-                        }
-                    } elseif ($isNearNeedy) {
-                        // Loose dump only holds ammo (<=50) and stores (<=50) per supply-dump-capacity.json
-                        $looseId = 'loose:' . $side . ':' . $curHex;
-                        $existingLoose = $state->logistics()['dumps'][$looseId] ?? ['ammo' => 0.0, 'stores' => 0.0];
-                        foreach (['ammo', 'stores'] as $k) {
-                            $room = max(0.0, 50.0 - (float) ($existingLoose[$k] ?? 0.0));
-                            $amt = floor(min($room, (float) ($cargo[$k] ?? 0.0)));
-                            if ($amt >= 1.0) {
-                                $unloadCargo[$k] = $amt;
-                                $hasUnload = true;
-                            }
-                        }
-                    }
-
-                    if ($hasUnload) {
-                        $run([
-                            'type' => 'convoy_unload',
-                            'side' => $side,
-                            'convoy_id' => $cid,
-                            'dump_id' => $dumpId,
-                            'cargo' => $unloadCargo,
-                        ]);
-                    }
-                }
-            }
-        }
-
-        // 3. Create a forward constructed dump if a front-line unit has >= 10 stores and no real dump within 5 hexes
+        // Create a forward constructed dump if a front-line unit has >= 10 stores and no real dump within 5 hexes
         $this->maybeCreateForwardDump($state, $map, $side, $run);
 
-        // 4. Resupply needy units stacked with or adjacent to friendly dumps (guarded for CommandDispatcher support)
-        $this->resupplyNeedyUnits($state, $data, $map, $side, $run, 50);
+        // Resupply needy units stacked with or adjacent to friendly dumps (guarded for CommandDispatcher support)
+        $this->resupplyNeedyUnits($state, $data, $map, $side, $run, 200);
 
         if ($side === 'axis') {
-            $this->planAxisCoastalShipping($state, $data, $map, $run);
+            $this->planAxisCoastalShipping($state, $data, $map, $dir, $run);
         }
     }
 
@@ -2261,48 +2014,53 @@ final class OperationalPlanner
             if (!empty($rr['cw_water_hauling_stage'])) {
                 return;
             }
-            $railhead = (string) ($rr['cw_railhead'] ?? 'D3714');
             $origin = 'E1830'; // Cairo (unlimited Commonwealth supply base per R-026)
-            if (!$map->hasHex($railhead) || !$this->logistics->isRailLineIntact($state, $map, $origin, $railhead, 'cw')) {
-                return;
-            }
-            // §54.32: rail never carries water (acts as pipeline); dynamically pick lowest-stock supply at railhead!
-            $rhFuel = 0.0;
-            $rhStores = 0.0;
-            $rhAmmo = 0.0;
-            foreach (($state->logistics()['dumps'] ?? []) as $dm) {
-                if (($dm['side'] ?? '') === 'cw' && ($dm['hex'] ?? '') === $railhead && ($dm['type'] ?? '') !== 'dummy') {
-                    $rhFuel += (float) ($dm['fuel'] ?? 0.0);
-                    $rhStores += (float) ($dm['stores'] ?? 0.0);
-                    $rhAmmo += (float) ($dm['ammo'] ?? 0.0);
+            ['target' => $target, 'need' => $need, 'surplus' => $surplus] = $this->assessSupplyPosition($state, $map, 'cw', $dir);
+
+            // Stations: the railhead, Alexandria, and any railway hex holding troops or a dump.
+            $stations = array_fill_keys([(string) ($rr['cw_railhead'] ?? 'D3714'), 'E3613'], true) + $target + $surplus;
+            $legs = [];
+            foreach (array_keys($stations) as $hex) {
+                if ($map->hasHex($hex) && !$this->isUnlimitedHub($state, $hex, 'cw')
+                    && $this->logistics->isRailLineIntact($state, $map, $origin, $hex, 'cw')) {
+                    $legs[$hex] = $this->truckCosts($map, $hex);
                 }
             }
-            if ($rhStores < 150.0) {
-                $supplyType = 'stores';
-            } elseif ($rhAmmo < 80.0) {
-                $supplyType = 'ammo';
-            } elseif ($rhFuel < 600.0) {
-                $supplyType = 'fuel';
-            } else {
-                $supplyType = (string) ($dir['supply_priority'] ?? 'fuel');
-                if ($supplyType === 'water') {
-                    $supplyType = 'stores';
+            $wants = array_fill_keys(array_keys($legs), ['stores' => 0.0, 'fuel' => 0.0, 'ammo' => 0.0]);
+            foreach ($need as $hex => $amounts) {
+                $reach = array_filter(array_map(static fn (array $costs): ?float => $costs[$hex] ?? null, $legs), 'is_float');
+                if ($reach !== []) {
+                    $id = array_search(min($reach), $reach, true);
+                    foreach ($wants[$id] as $type => $_) {
+                        $wants[$id][$type] += $amounts[$type] + $target[$hex][$type];
+                    }
                 }
             }
-            // Respect 1,500-ton CW rail capacity: fuel=0.125t/pt, stores=1t/pt, ammo=4t/pt
-            $points = match ($supplyType) {
-                'fuel' => 600.0,   // 75t
-                'ammo' => 80.0,    // 320t
-                default => 200.0,  // 200t stores
-            };
-            $run([
-                'type' => 'rail_transport',
-                'side' => 'cw',
-                'from_hex' => $origin,
-                'to_hex' => $railhead,
-                'supply_type' => $supplyType,
-                'points' => $points,
-            ]);
+
+            // §54.32: one 1,500-ton run of a single commodity; water travels by pipeline.
+            $weights = $data->table('equivalent-weights')['supply_tons'];
+            $best = null;
+            $bestScore = 0.0;
+            foreach ($wants as $hex => $wanted) {
+                $dump = $state->logistics()['dumps']['rail:cw:' . $hex] ?? [];
+                $caps = $this->effectiveDumpCaps($data, $map, $dump, $hex, true);
+                foreach ($wanted as $type => $points) {
+                    [$num, $den] = array_pad(explode('/', (string) $weights[$type]), 2, 1);
+                    $gap = $points - ($surplus[$hex][$type] ?? 0.0);
+                    if ($gap < 1.0) {
+                        continue;
+                    }
+                    $cargo = floor(min($gap, 1500.0 * $den / $num, $caps[$type] - (float) ($dump[$type] ?? 0.0)));
+                    $weight = ($type === 'ammo' ? 0.7 : 1.0) * ($type === ($dir['supply_priority'] ?? '') ? 1.5 : 1.0);
+                    if ($cargo >= 1.0 && $weight * $cargo / $points > $bestScore) {
+                        $bestScore = $weight * $cargo / $points;
+                        $best = ['to_hex' => $hex, 'supply_type' => $type, 'points' => $cargo];
+                    }
+                }
+            }
+            if ($best !== null) {
+                $run(['type' => 'rail_transport', 'side' => 'cw', 'from_hex' => $origin] + $best);
+            }
         } else {
             // Axis rail only if >= 5 controlled rail hexes and active rolling stock lots
             $axisHexes = $rr['axis_controlled_hexes'] ?? [];
@@ -2390,175 +2148,503 @@ final class OperationalPlanner
     // INTERNAL LOGISTICS & AIR HELPERS
     // =========================================================================
 
-    private function loadIdleConvoys(
+    /**
+     * Works out what each friendly position needs over the next two Game-Turns and which hexes hold
+     * more than their own garrison needs. Units are served by a dump in their own or an adjacent hex.
+     *
+     * @param array<string, mixed> $dir
+     * @return array{need: array<string, array<string, float>>, target: array<string, array<string, float>>, surplus: array<string, array<string, float>>, urgent: array<string, float>}
+     */
+    private function assessSupplyPosition(GameState $state, MapGraph $map, string $side, array $dir): array
+    {
+        $zero = ['stores' => 0.0, 'fuel' => 0.0, 'ammo' => 0.0, 'water' => 0.0];
+        $kinds = array_keys($zero);
+        $logistics = $state->logistics();
+        $stageKey = $state->turn() . ':' . $state->opstage();
+        $waterMult = max(1, (int) ($state->weather()['water_mult'] ?? 1));
+
+        $stock = [];
+        $movable = [];
+        $hasDump = [];
+        foreach ($logistics['dumps'] ?? [] as $dump) {
+            $hex = (string) ($dump['hex'] ?? '');
+            if (($dump['side'] ?? '') !== $side || ($dump['type'] ?? 'real') === 'dummy' || !$map->hasHex($hex)) {
+                continue;
+            }
+            $stock[$hex] ??= $zero;
+            $movable[$hex] ??= $zero;
+            // §53.25: cargo that already travelled this stage feeds units here but cannot be hauled on.
+            $locked = ($dump['unloaded_stage'] ?? '') === $stageKey && (float) ($dump['unloaded_cp_used'] ?? 0.0) > 0.0;
+            foreach ($kinds as $k) {
+                $stock[$hex][$k] += (float) ($dump[$k] ?? 0.0);
+                $movable[$hex][$k] += $locked ? 0.0 : (float) ($dump[$k] ?? 0.0);
+            }
+            if (!empty($dump['constructed'])) {
+                $hasDump[$hex] = true;
+            }
+        }
+
+        $hexNeed = [];
+        $urgent = [];
+        foreach ($state->units() as $u) {
+            $hex = (string) ($u['hex'] ?? '');
+            if (($u['side'] ?? '') !== $side || !in_array($u['status'] ?? '', ['active', 'reserve'], true)
+                || !$map->hasHex($hex) || str_starts_with($hex, 'M') || ($u['unit_type'] ?? '') === 'commander'
+                || $this->isUnlimitedHub($state, $hex, $side)) {
+                continue;
+            }
+            $sp = max(0, (int) ($u['strength_points'] ?? 0));
+            $class = $u['unit_class'] ?? '';
+            $vehicles = !empty($u['motorized']) || in_array($class, ['armor', 'gun', 'truck'], true);
+            $needs = [
+                'stores' => in_array($u['unit_type'] ?? '', ['hq', 'engineer'], true) ? 2.0 : max(1, $sp) * 8.0,
+                'fuel' => $vehicles ? 1.5 * max(24.0, (float) ($u['supply_caps']['fuel'] ?? 24.0)) : 0.0,
+                'ammo' => $state->isCombatUnit($u) ? $sp * 3.0 : 0.0,
+                'water' => ($class === 'infantry' ? min(1, $sp) : $sp) * 5.0 * $waterMult
+                    + (($u['nation'] ?? '') === 'it' ? 2.0 : 0.0),
+            ];
+            $hexNeed[$hex] ??= $zero;
+            foreach ($kinds as $k) {
+                $hexNeed[$hex][$k] += max(0.0, $needs[$k] - (float) ($u['supplies'][$k] ?? 0.0));
+            }
+            if (!empty($u['dehydrated']) || !empty($u['half_rations']) || (int) ($u['unfed_turns'] ?? 0) > 0
+                || (($u['nation'] ?? '') === 'it' && ($u['pasta_fed'] ?? true) === false)) {
+                $urgent[$hex] = 1.6;
+            }
+        }
+
+        // Stranded trucks are only useful again once somebody brings fuel to their own hex, which
+        // takes a dump there, a unit to build one, or a train.
+        $rescue = [];
+        foreach ($logistics['convoys'] ?? [] as $convoy) {
+            $hex = (string) ($convoy['hex'] ?? '');
+            $rate = array_sum(array_map('intval', $convoy['trucks'] ?? []));
+            if (($convoy['side'] ?? '') === $side && ($convoy['status'] ?? 'active') !== 'abandoned' && $map->hasHex($hex)
+                && !$this->isUnlimitedHub($state, $hex, $side)
+                && (isset($hasDump[$hex]) || $state->unitsInHex($hex, $side, true) !== []
+                    || ($side === 'cw' && $this->logistics->isRailLineIntact($state, $map, 'E1830', $hex, 'cw')))
+                && (float) ($convoy['cargo']['fuel'] ?? 0.0) + ($stock[$hex]['fuel'] ?? 0.0) < $rate * 3) {
+                $rescue[$hex] = ($rescue[$hex] ?? 0.0) + $rate * 12.0;
+                $urgent[$hex] = 1.6;
+            }
+        }
+
+        uasort($hexNeed, static fn (array $a, array $b): int => $b['stores'] <=> $a['stores']);
+        $target = [];
+        foreach ($hexNeed as $hex => $amounts) {
+            $serving = $hex;
+            if (!isset($hasDump[$hex])) {
+                foreach ($map->neighbors($hex) as $edge) {
+                    if (isset($hasDump[$edge['hex']])) {
+                        $serving = $edge['hex'];
+                        break;
+                    }
+                }
+            }
+            $target[$serving] ??= $zero;
+            foreach ($kinds as $k) {
+                $target[$serving][$k] += $amounts[$k];
+            }
+            if (isset($urgent[$hex])) {
+                $urgent[$serving] = $urgent[$hex];
+            }
+        }
+
+        foreach ($rescue as $hex => $fuel) {
+            $target[$hex] ??= $zero;
+            $target[$hex]['fuel'] += $fuel;
+        }
+
+        $focusHex = (string) ($dir['schwerpunkt_hex'] ?? '');
+        $stockpiling = ($dir['campaign_phase'] ?? '') === 'stockpile' && $map->hasHex($focusHex);
+        $need = [];
+        foreach ($target as $hex => $amounts) {
+            if (isset($dir['recent_port_captures'][$hex]) || ($stockpiling && $map->distance($hex, $focusHex) <= 3)) {
+                $target[$hex]['fuel'] = $amounts['fuel'] * 1.5 + 50.0;
+                $target[$hex]['ammo'] = $amounts['ammo'] * 1.5;
+            }
+            if ($this->hasUnlimitedWater($state, $map, $hex, $side)) {
+                $target[$hex]['water'] = 0.0;
+            }
+            foreach ($kinds as $k) {
+                $need[$hex][$k] = max(0.0, $target[$hex][$k] - ($stock[$hex][$k] ?? 0.0));
+            }
+        }
+
+        $surplus = [];
+        foreach ($movable as $hex => $amounts) {
+            foreach ($kinds as $k) {
+                $surplus[$hex][$k] = min($amounts[$k], max(0.0, $stock[$hex][$k] - ($target[$hex][$k] ?? 0.0)));
+            }
+        }
+        $friendlyPorts = [];
+        foreach ($logistics['ports'] ?? [] as $port) {
+            if (($port['side'] ?? '') === $side && $map->hasHex((string) ($port['hex'] ?? ''))) {
+                $friendlyPorts[$port['hex']] = true;
+                $surplus[$port['hex']] ??= $zero;
+            }
+        }
+        foreach (['E1730', 'E1829', 'E1830', 'E1930', 'E1931', 'E3613', 'E3714'] as $hex) {
+            if ($this->isUnlimitedHub($state, $hex, $side)) {
+                $surplus[$hex] = array_fill_keys($kinds, INF);
+            }
+        }
+        foreach (array_keys($surplus) as $hex) {
+            if (str_starts_with($hex, 'M')) {
+                unset($surplus[$hex]);
+            } elseif (isset($friendlyPorts[$hex]) || $this->hasUnlimitedWater($state, $map, $hex, $side)) {
+                // §52.23: convoys also fill up with water freely at friendly ports.
+                $surplus[$hex]['water'] = INF;
+            }
+        }
+
+        return ['need' => $need, 'target' => $target, 'surplus' => $surplus, 'urgent' => $urgent];
+    }
+
+    /**
+     * Runs every truck convoy of `$side` as a multi-stage shuttle: loaded convoys drive to the best
+     * position that needs their cargo, empty ones to the best source for a needy position.
+     * With `$orgPhase` it only loads and unloads in place, which costs no CP then (§53.24).
+     *
+     * @param array<string, mixed> $dir
+     */
+    private function runConvoys(
         GameState $state,
         DataLoader $data,
         MapGraph $map,
         string $side,
-        string $supplyPriority,
+        array $dir,
+        string $priority,
         bool $orgPhase,
-        callable $run,
-        ?string $focus = null
+        callable $run
     ): void {
-        $convoys = $state->logistics()['convoys'] ?? [];
-        $stageKey = $state->turn() . ':' . $state->opstage();
-        $truckSpecs = $this->indexTruckSpecs($data);
-        ksort($convoys);
+        ['need' => $need, 'surplus' => $surplus, 'urgent' => $urgent] = $this->assessSupplyPosition($state, $map, $side, $dir);
+        $weather = $state->weather();
+        $truckSpecs = array_column($data->table('truck-characteristics')['rows'], null, 'truck');
+        $needsFuel = $state->rulesOptions()['full_logistics'] ?? true;
 
-        foreach ($convoys as $cid => $convoy) {
-            // Re-read dumps on every iteration so earlier convoy loads are reflected immediately
-            $dumps = $state->logistics()['dumps'] ?? [];
-            if (($convoy['side'] ?? '') !== $side || ($convoy['status'] ?? 'active') === 'abandoned') {
-                continue;
-            }
-            if (!empty($convoy['leapfrog_locked'])) {
-                continue;
-            }
-            $cargo = $convoy['cargo'] ?? ['fuel' => 0.0, 'water' => 0.0, 'ammo' => 0.0, 'stores' => 0.0];
-            $fuelRate = 0.0;
-            foreach (['light', 'medium', 'heavy'] as $cls) {
-                $fuelRate += (int) ($convoy['trucks'][$cls] ?? 0) * (float) ($truckSpecs[$cls]['fuel_consumption'] ?? 1.0);
-            }
-            $returnFuelReserve = $fuelRate > 0.0 ? max(10.0, ceil($fuelRate * 6.0)) : 0.0;
-            $curNonFuel = (float) ($cargo['water'] ?? 0) + (float) ($cargo['ammo'] ?? 0) + (float) ($cargo['stores'] ?? 0);
-            $curFuel = (float) ($cargo['fuel'] ?? 0);
-            // Reload empty convoys OR returning convoys carrying only their return fuel buffer!
-            if ($curNonFuel >= 1.0 || $curFuel > ($returnFuelReserve + 1.0)) {
-                continue;
-            }
+        $value = ['stores' => 1.0, 'water' => 1.0, 'fuel' => 0.9, 'ammo' => 0.7];
+        $share = ['stores' => 0.45, 'water' => 0.30, 'fuel' => 0.25, 'ammo' => 0.25];
+        if (isset($value[$priority])) {
+            $value[$priority] *= 1.6;
+            $share[$priority] += 0.25;
+        }
+        arsort($value);
+        $kinds = array_keys($value);
 
-            $extendedCpa = $this->convoyExtendedCpa($convoy);
-            $cpNeeded = $orgPhase ? 0.0 : 2.0;
-            if (((float) ($convoy['cpa_used'] ?? 0.0) + $cpNeeded) > $extendedCpa) {
-                continue;
-            }
-
-            $hex = (string) ($convoy['hex'] ?? '');
-            // Find a non-leapfrogged dump in the same hex with supplies
-            $sourceDumpId = null;
-            $sourceDump = null;
-            foreach ($dumps as $did => $dump) {
-                if (($dump['side'] ?? '') !== $side || ($dump['hex'] ?? '') !== $hex || ($dump['type'] ?? '') === 'dummy') {
-                    continue;
-                }
-                // §53.25: never load cargo unloaded earlier this OpStage!
-                if (($dump['unloaded_stage'] ?? '') === $stageKey && (float) ($dump['unloaded_cp_used'] ?? 0.0) > 0.0) {
-                    continue;
-                }
-                $avail = (float) ($dump['fuel'] ?? 0) + (float) ($dump['water'] ?? 0) + (float) ($dump['ammo'] ?? 0) + (float) ($dump['stores'] ?? 0);
-                if ($avail > 0.0) {
-                    $sourceDumpId = (string) $did;
-                    $sourceDump = $dump;
-                    break;
-                }
-            }
-
-            $unlimited = $this->isUnlimitedHub($state, $hex, $side);
-            // §52.23: Major cities, oases, friendly ports, and CW pipeline/railhead provide unlimited water for convoy loading
-            $hexInfo = $map->hex($hex);
-            $isFriendlyPort = false;
-            foreach (($state->logistics()['ports'] ?? []) as $pt) {
-                if (($pt['side'] ?? '') === $side && ($pt['hex'] ?? '') === $hex) {
-                    $isFriendlyPort = true;
-                    break;
-                }
-            }
-            $unlimitedWater = $unlimited
-                || strtolower((string) ($hexInfo['terrain'] ?? '')) === 'oasis'
-                || strtolower((string) ($hexInfo['settlement'] ?? '')) === 'major-city'
-                || $isFriendlyPort
-                || $this->logistics->isHexPipelineSupplied($state, $map, $hex, $side);
-
-            if ($sourceDumpId === null || $sourceDump === null) {
-                if (!$unlimited && !$unlimitedWater) {
-                    continue;
-                }
-                $sourceDumpId = 'unlimited:' . $hex;
-                $sourceDump = [];
-            }
-
-            // Compute safe load within 80% of truck lift capacity split across priority & fuel
-            $caps = ['ammo' => 0.0, 'fuel' => 0.0, 'stores' => 0.0, 'water' => 0.0];
-            foreach (['light', 'medium', 'heavy'] as $cls) {
-                $cnt = (int) ($convoy['trucks'][$cls] ?? 0);
-                if ($cnt <= 0) {
-                    continue;
-                }
-                $sp = $truckSpecs[$cls]['supply_points'] ?? match ($cls) {
-                    'light' => ['ammo' => 2, 'fuel' => 50, 'stores' => 6, 'water' => 40],
-                    'medium' => ['ammo' => 4, 'fuel' => 120, 'stores' => 15, 'water' => 100],
-                    default => ['ammo' => 8, 'fuel' => 250, 'stores' => 30, 'water' => 200],
-                };
-                foreach (['ammo', 'fuel', 'stores', 'water'] as $k) {
-                    $caps[$k] += $cnt * (float) ($sp[$k] ?? 0.0);
-                }
-            }
-
-            // Prioritize water (especially for Italian pasta §52.6 & dehydrated units!) + fuel + stores + ammo
-            $waterUrgent = ($supplyPriority === 'water');
-            if ($focus === null && !$waterUrgent) {
-                foreach ($state->units() as $u) {
-                    if (($u['side'] ?? '') === $side && ($u['status'] ?? '') === 'active') {
-                        if (!empty($u['dehydrated']) || ($u['water_shortage_stages'] ?? 0) > 0
-                            || (($u['nation'] ?? '') === 'it' && ($u['pasta_fed'] ?? true) === false)) {
-                            $waterUrgent = true;
-                            break;
-                        }
+        // Trucks keep out of hexes next to spotted enemies unless friendly troops hold them (§10.29).
+        $enemyZone = [];
+        foreach ($this->fow->filter($state, $side, $map)['units'] ?? [] as $enemy) {
+            if (($enemy['side'] ?? $side) !== $side && $map->hasHex((string) ($enemy['hex'] ?? ''))) {
+                $enemyZone[$enemy['hex']] = true;
+                foreach ($map->neighbors($enemy['hex']) as $edge) {
+                    if ($state->unitsInHex($edge['hex'], $side) === []) {
+                        $enemyZone[$edge['hex']] = true;
                     }
                 }
             }
-            // Organisation preloads before the truck decision. Use the standing supply order until then.
-            $loadFocus = $focus ?? ($waterUrgent ? 'emergency_water_pasta'
-                : ($supplyPriority === 'fuel' ? 'armored_fuel_push' : 'balanced_sustainment'));
-            $shares = match ($loadFocus) {
-                'emergency_water_pasta' => ['water' => 0.50, 'fuel' => 0.22, 'stores' => 0.10, 'ammo' => 0.06],
-                'armored_fuel_push' => ['fuel' => 0.48, 'water' => 0.20, 'stores' => 0.12, 'ammo' => 0.08],
-                default => ['fuel' => 0.30, 'water' => 0.26, 'stores' => 0.18, 'ammo' => 0.14],
-            };
+        }
+        $need = array_diff_key($need, $enemyZone);
+        $surplus = array_diff_key($surplus, $enemyZone);
+        $threats = array_filter($dir['sector_threats'] ?? [], static fn ($heat) => $heat >= 8);
 
-            $load = ['fuel' => 0.0, 'water' => 0.0, 'ammo' => 0.0, 'stores' => 0.0];
-            // Account for any existing return fuel already onboard so we never exceed lift capacity (§54.2)
-            $usedFrac = ($caps['fuel'] > 0.0 && $curFuel > 0.0) ? min(0.85, $curFuel / $caps['fuel']) : 0.0;
-            $fracRemaining = max(0.0, 0.88 - $usedFrac);
-            $order = $waterUrgent
-                ? ['water', 'fuel', 'stores', 'ammo']
-                : array_values(array_unique([$supplyPriority, 'fuel', 'water', 'stores', 'ammo']));
-            foreach ($order as $k) {
-                if ($fracRemaining <= 0.04 || $caps[$k] <= 0.0) {
-                    continue;
-                }
-                if ($k === 'water' && $unlimitedWater) {
-                    $avail = $caps['water'];
-                } else {
-                    $avail = $unlimited ? $caps[$k] : (float) ($sourceDump[$k] ?? 0.0);
-                }
-                if ($avail <= 0.0) {
-                    continue;
-                }
-                $share = min($fracRemaining, (float) ($shares[$k] ?? 0.20));
-                $want = floor(min($avail, $caps[$k] * $share));
-                // Ensure convoy always departs with at least enough fuel for round-trip shuttle!
-                if ($k === 'fuel' && $returnFuelReserve > 0.0 && ($curFuel + $want) < ($returnFuelReserve * 1.5)) {
-                    $needExtra = ceil(($returnFuelReserve * 1.5) - $curFuel);
-                    $maxByFrac = floor($caps['fuel'] * min($fracRemaining, 0.45));
-                    $want = floor(min($avail, max($want, min($needExtra, $maxByFrac))));
-                }
-                if ($want >= 1.0) {
-                    $load[$k] = $want;
-                    $fracRemaining -= ($want / $caps[$k]);
+        // CP from each needy hex back to the nearest place a convoy can refuel.
+        $fuelHexes = array_keys(array_filter($surplus, static fn (array $avail): bool => $avail['fuel'] >= 250.0));
+        $home = [];
+        foreach (array_keys($need) as $to) {
+            $home[$to] = min([90.0, ...array_map(fn (string $from): float => $this->truckCosts($map, $from)[$to] ?? 90.0, $fuelHexes)]);
+        }
+
+        $convoys = array_filter($state->logistics()['convoys'] ?? [], static fn (array $c): bool =>
+            ($c['side'] ?? '') === $side && ($c['status'] ?? 'active') !== 'abandoned' && $map->hasHex((string) ($c['hex'] ?? '')));
+        ksort($convoys);
+        // Cargo already on the road is allotted before empty trucks look for work.
+        $isLoaded = static fn (array $c): bool =>
+            ($c['cargo']['stores'] ?? 0) + ($c['cargo']['ammo'] ?? 0) + ($c['cargo']['water'] ?? 0) > 0;
+        uasort($convoys, static fn (array $a, array $b): int => $isLoaded($b) <=> $isLoaded($a));
+
+        foreach (array_keys($convoys) as $cid) {
+            $cap = array_fill_keys($kinds, 0.0);
+            $rate = 0.0;
+            foreach ($truckSpecs as $class => $spec) {
+                $count = (int) ($convoys[$cid]['trucks'][$class] ?? 0);
+                $rate += $needsFuel ? $count * (float) $spec['fuel_consumption'] : 0.0;
+                foreach ($kinds as $k) {
+                    $cap[$k] += $count * (float) $spec['supply_points'][$k];
                 }
             }
+            if ($cap['stores'] <= 0.0) {
+                continue;
+            }
+            $avoid = $enemyZone + (empty($convoys[$cid]['escort']) ? $threats : []);
+            $handlingCp = $orgPhase ? 0.0 : 2.0;
+            $unreachable = [];
 
-            if (array_sum($load) >= 1.0) {
-                $run([
-                    'type' => 'convoy_load',
-                    'side' => $side,
-                    'convoy_id' => $cid,
-                    'dump_id' => $sourceDumpId,
-                    'cargo' => $load,
-                ]);
+            for ($step = 0; $step < 10; $step++) {
+                $convoy = $state->logistics()['convoys'][$cid];
+                $hex = (string) $convoy['hex'];
+                $cargo = array_map('floatval', $convoy['cargo'] ?? []) + array_fill_keys($kinds, 0.0);
+                $remCpa = $this->convoyExtendedCpa($convoy) - (float) ($convoy['cpa_used'] ?? 0.0);
+                $costs = $this->truckCosts($map, $hex);
+                $hexFuel = $this->isUnlimitedHub($state, $hex, $side) ? INF : $this->hexDumpFuel($state, $hex);
+                $destination = null;
+                $carry = 0.0;
+
+                // 1. Deliver what is on board, keeping the fuel to get there and on to a fuel dump.
+                $bestScore = 0.0;
+                $drop = [];
+                foreach ($need as $to => $wanted) {
+                    if (!isset($costs[$to]) || isset($unreachable[$to])) {
+                        continue;
+                    }
+                    $tripFuel = ceil(($costs[$to] + $home[$to]) / 5.0 + 2.0) * $rate;
+                    if ($to !== $hex && $tripFuel > $cargo['fuel'] + $hexFuel) {
+                        continue;
+                    }
+                    $spare = $cargo;
+                    $spare['fuel'] -= $tripFuel;
+                    $give = [];
+                    $worth = 0.0;
+                    foreach ($kinds as $k) {
+                        $give[$k] = floor(max(0.0, min($spare[$k], $wanted[$k])));
+                        $worth += $value[$k] * $give[$k] / $cap[$k];
+                    }
+                    $score = $worth * ($urgent[$to] ?? 1.0) / ($costs[$to] + 6.0);
+                    if ($worth >= 0.03 && $score > $bestScore) {
+                        [$destination, $bestScore, $drop, $carry] = [$to, $score, $give, $tripFuel];
+                    }
+                }
+                if ($destination === $hex) {
+                    if ($remCpa < $handlingCp) {
+                        break;
+                    }
+                    $dumpId = $this->findConstructedDumpInHex($state, $side, $hex)
+                        ?? $this->ensureConstructedDumpForConvoy($state, $data, $map, $side, $cid, $hex, $cargo,
+                            $orgPhase ? 4.0 : $remCpa, $run);
+                    $convoy = $state->logistics()['convoys'][$cid];
+                    $dump = $state->logistics()['dumps'][$dumpId ?? 'loose:' . $side . ':' . $hex] ?? [];
+                    $caps = $this->effectiveDumpCaps($data, $map, $dump, $hex, $dumpId !== null);
+                    foreach ($kinds as $k) {
+                        $drop[$k] = floor(max(0.0, min($drop[$k], (float) $convoy['cargo'][$k], $caps[$k] - (float) ($dump[$k] ?? 0.0))));
+                    }
+                    unset($need[$hex]);
+                    if (array_sum($drop) >= 1.0
+                        && $this->convoyExtendedCpa($convoy) - (float) ($convoy['cpa_used'] ?? 0.0) >= $handlingCp) {
+                        $run(['type' => 'convoy_unload', 'side' => $side, 'convoy_id' => $cid, 'dump_id' => $dumpId, 'cargo' => $drop]);
+                    }
+                    continue;
+                }
+
+                // 2. Nothing to deliver: take the source and position worth most per CP travelled.
+                $onBoard = $cargo['stores'] / $cap['stores'] + $cargo['ammo'] / $cap['ammo'] + $cargo['water'] / $cap['water'];
+                if ($destination === null) {
+                    $drop = [];
+                    $load = [];
+                    foreach ($surplus as $from => $avail) {
+                        $approachFuel = $from === $hex ? 0.0 : ceil(($costs[$from] ?? 0.0) / 5.0 + 1.0) * $rate;
+                        if (!isset($costs[$from]) || isset($unreachable[$from]) || ($orgPhase && $from !== $hex)
+                            || $approachFuel > $cargo['fuel'] + $hexFuel) {
+                            continue;
+                        }
+                        $fuelLeft = max(0.0, $cargo['fuel'] - $approachFuel);
+                        $dumpFuel = $avail['fuel'] === INF ? INF : $this->hexDumpFuel($state, $from);
+                        $legs = $this->truckCosts($map, $from);
+                        foreach ($need as $to => $wanted) {
+                            if (!isset($legs[$to]) || isset($unreachable[$to])) {
+                                continue;
+                            }
+                            $tripFuel = ceil(($legs[$to] + $home[$to]) / 5.0 + 4.0) * $rate;
+                            if ($fuelLeft + $dumpFuel < $tripFuel) {
+                                continue;
+                            }
+                            $take = array_fill_keys($kinds, 0.0);
+                            $room = 0.97 - $onBoard - max($tripFuel, $fuelLeft) / $cap['fuel'];
+                            $worth = 0.0;
+                            // First pass gives every commodity its share, second fills up by value.
+                            foreach ([$share, []] as $limits) {
+                                foreach ($value as $k => $weight) {
+                                    if ($room <= 0.0 || ($from === $to && $k !== 'water')) {
+                                        continue;
+                                    }
+                                    $more = floor(max(0.0, min($wanted[$k] - $take[$k], $avail[$k] - $take[$k],
+                                        $cap[$k] * min($room, $limits[$k] ?? 1.0))));
+                                    $take[$k] += $more;
+                                    $room -= $more / $cap[$k];
+                                    $worth += $weight * $more / $cap[$k];
+                                }
+                            }
+                            $score = $worth * ($urgent[$to] ?? 1.0) / ($costs[$from] + $legs[$to] + 8.0);
+                            if ($worth >= 0.04 && $score > $bestScore) {
+                                $take['fuel'] += max(0.0, ceil($tripFuel - $fuelLeft));
+                                [$destination, $bestScore, $load] = [$from, $score, $take];
+                            }
+                        }
+                    }
+                    if ($destination === null) {
+                        // No work: wait at a fuel dump, or failing that where a rescue column can unload.
+                        $reach = $rate > 0.0 ? floor(($cargo['fuel'] + min($hexFuel, 1e6)) / $rate) * 5.0 : 90.0;
+                        $inReach = array_filter(array_diff_key($costs, $unreachable, $enemyZone), static fn (float $cp): bool => $cp <= $reach);
+                        $havens = array_intersect_key($inReach, array_flip($fuelHexes))
+                            ?: array_filter($inReach, fn (string $at): bool => $this->findConstructedDumpInHex($state, $side, $at) !== null
+                                || $state->unitsInHex($at, $side, true) !== [], ARRAY_FILTER_USE_KEY);
+                        if ($havens === [] || isset($havens[$hex])) {
+                            break;
+                        }
+                        $destination = (string) array_search(min($havens), $havens, true);
+                    }
+                    if ($destination === $hex) {
+                        if (!$this->loadFromHex($state, $map, $side, $cid, $hex, $load, $handlingCp, $run)) {
+                            break;
+                        }
+                        foreach ($kinds as $k) {
+                            $surplus[$hex][$k] = max(0.0, $surplus[$hex][$k] - $load[$k]);
+                        }
+                        continue;
+                    }
+                    $carry = ceil($costs[$destination] / 5.0 + 1.0) * $rate;
+                }
+
+                // Dump fuel only covers a move that starts here, so carry what later legs burn.
+                if ($carry > $cargo['fuel'] && $hexFuel > 0.0) {
+                    $this->loadFromHex($state, $map, $side, $cid, $hex,
+                        ['fuel' => min($carry - $cargo['fuel'], floor($cap['fuel'] * max(0.0, 0.97 - $onBoard) - $cargo['fuel']))], $handlingCp, $run);
+                    $convoy = $state->logistics()['convoys'][$cid];
+                    $remCpa = $this->convoyExtendedCpa($convoy) - (float) ($convoy['cpa_used'] ?? 0.0);
+                }
+
+                // 3. Drive as far toward the destination as CP and fuel allow.
+                $budget = $orgPhase ? 0.0 : $remCpa;
+                $range = 120.0;
+                if ($rate > 0.0 && !$this->isUnlimitedHub($state, $hex, $side)) {
+                    $range = min($range, floor(((float) $convoy['cargo']['fuel'] + $this->hexDumpFuel($state, $hex)) / $rate) * 5.0);
+                }
+                $path = $budget >= 0.5 ? $this->findSafeConvoyStepPath($map, $hex, $destination, $budget, $weather, $avoid, $range) : [];
+                if ($budget >= 4.0 && count($path) < 2) {
+                    $unreachable[$destination] = true;
+                    continue;
+                }
+                if (count($path) >= 2
+                    && !empty($run(['type' => 'convoy_move', 'side' => $side, 'convoy_id' => $cid, 'path' => $path])['ok'])
+                    && end($path) === $destination) {
+                    continue;
+                }
+                // Still on the way: later convoys should not haul the same cargo to the same place.
+                foreach ($drop as $k => $amount) {
+                    $need[$destination][$k] -= $amount;
+                }
+                break;
             }
         }
+    }
+
+    /**
+     * Loads `$wanted` from however many friendly dumps in the hex it takes, CP permitting.
+     *
+     * @param array<string, float> $wanted
+     */
+    private function loadFromHex(
+        GameState $state,
+        MapGraph $map,
+        string $side,
+        string $cid,
+        string $hex,
+        array $wanted,
+        float $handlingCp,
+        callable $run
+    ): bool {
+        $wanted += ['fuel' => 0.0, 'water' => 0.0, 'ammo' => 0.0, 'stores' => 0.0];
+        $stageKey = $state->turn() . ':' . $state->opstage();
+        $freeWater = $this->hasUnlimitedWater($state, $map, $hex, $side);
+        foreach ($state->logistics()['ports'] ?? [] as $port) {
+            $freeWater = $freeWater || (($port['side'] ?? '') === $side && ($port['hex'] ?? '') === $hex);
+        }
+
+        $sources = [];
+        if ($this->isUnlimitedHub($state, $hex, $side)) {
+            $sources['unlimited:' . $hex] = array_fill_keys(array_keys($wanted), INF);
+        } else {
+            foreach ($state->logistics()['dumps'] ?? [] as $did => $dump) {
+                // §53.25: never pick up cargo another convoy dropped here this stage.
+                if (($dump['side'] ?? '') === $side && ($dump['hex'] ?? '') === $hex && ($dump['type'] ?? 'real') !== 'dummy'
+                    && (($dump['unloaded_stage'] ?? '') !== $stageKey || (float) ($dump['unloaded_cp_used'] ?? 0.0) <= 0.0)) {
+                    $sources[(string) $did] = $dump;
+                }
+            }
+            if ($freeWater) {
+                $sources['unlimited:' . $hex] = ['water' => INF];
+            }
+        }
+
+        $loaded = false;
+        foreach ($sources as $did => $source) {
+            $convoy = $state->logistics()['convoys'][$cid];
+            if ((float) ($convoy['cpa_used'] ?? 0.0) + $handlingCp > $this->convoyExtendedCpa($convoy)) {
+                break;
+            }
+            $take = [];
+            foreach ($wanted as $k => $amount) {
+                $take[$k] = $k === 'water' && $freeWater ? $amount : floor(max(0.0, min($amount, (float) ($source[$k] ?? 0.0))));
+            }
+            if (array_sum($take) >= 1.0
+                && !empty($run(['type' => 'convoy_load', 'side' => $side, 'convoy_id' => $cid, 'dump_id' => $did, 'cargo' => $take])['ok'])) {
+                $loaded = true;
+                foreach ($take as $k => $amount) {
+                    $wanted[$k] -= $amount;
+                }
+            }
+        }
+        return $loaded;
+    }
+
+    /** Units here draw water without limit (§52.21-52.23): oasis, major city, unlimited base or pipeline. */
+    private function hasUnlimitedWater(GameState $state, MapGraph $map, string $hex, string $side): bool
+    {
+        $info = $map->hex($hex);
+        return ($info['terrain'] ?? '') === 'oasis' || ($info['settlement'] ?? '') === 'major-city'
+            || $this->isUnlimitedHub($state, $hex, $side)
+            || $this->logistics->isHexPipelineSupplied($state, $map, $hex, $side);
+    }
+
+    /**
+     * Fair-weather truck CP from `$from` to every hex within 90 CP, cached because positions recur all campaign.
+     *
+     * @return array<string, float>
+     */
+    private function truckCosts(MapGraph $map, string $from): array
+    {
+        if (isset($this->truckCostCache[$from])) {
+            return $this->truckCostCache[$from];
+        }
+        $costs = [$from => 0.0];
+        $queue = new \SplPriorityQueue();
+        $queue->setExtractFlags(\SplPriorityQueue::EXTR_BOTH);
+        $queue->insert($from, 0.0);
+        while (!$queue->isEmpty()) {
+            ['data' => $hex, 'priority' => $priority] = $queue->extract();
+            if (-$priority > $costs[$hex]) {
+                continue;
+            }
+            if (!isset($this->truckEdges[$hex])) {
+                $this->truckEdges[$hex] = [];
+                foreach ($map->neighbors($hex) as $edge) {
+                    $cost = $this->truckStepCost($edge, $map->hex($edge['hex']) ?? [], 'normal', []);
+                    if ($cost !== null) {
+                        $this->truckEdges[$hex][$edge['hex']] = $cost;
+                    }
+                }
+            }
+            foreach ($this->truckEdges[$hex] as $next => $cost) {
+                $total = $costs[$hex] + $cost;
+                if ($total <= 90.0 && $total < ($costs[$next] ?? INF)) {
+                    $costs[$next] = $total;
+                    $queue->insert($next, -$total);
+                }
+            }
+        }
+        if (count($this->truckCostCache) >= 600) {
+            array_shift($this->truckCostCache);
+        }
+        return $this->truckCostCache[$from] = $costs;
     }
 
     private function maybeCreateForwardDump(GameState $state, MapGraph $map, string $side, callable $run): void
@@ -2620,66 +2706,16 @@ final class OperationalPlanner
      * @param array<string, mixed> $weather
      * @return string[]
      */
-    private function findSafeConvoyStepPath(MapGraph $map, string $from, string $to, float $maxCp, array $weather, array $unsafe = []): array
+    private function findSafeConvoyStepPath(MapGraph $map, string $from, string $to, float $maxCp, array $weather, array $unsafe = [], float $range = 120.0): array
     {
         $condition = strtolower((string) ($weather['condition'] ?? 'normal'));
         $affected = $weather['affected_sheets'] ?? [];
 
-        $stepCostFn = static function (string $cur, string $next, array $edge, array $hexInfo) use ($condition, $affected, $unsafe): ?float {
-            if (isset($unsafe[$next])) {
-                return null;
-            }
-            $terrain = strtolower((string) ($hexInfo['terrain'] ?? 'clear'));
-            $features = $edge['features'] ?? [];
-            $hasRoad = in_array('road', $features, true);
-            $hasTrack = in_array('track', $features, true);
-            $hasRail = in_array('railroad', $features, true);
+        $stepCostFn = fn (string $cur, string $next, array $edge, array $hexInfo): ?float =>
+            isset($unsafe[$next]) ? null : $this->truckStepCost($edge, $hexInfo, $condition, $affected);
 
-            // Never enter off-road salt-marsh (§53.31 abandonment!) or impassable terrain
-            if ($terrain === 'salt-marsh' && !$hasRoad && !$hasTrack) {
-                return null;
-            }
-            if (in_array($terrain, ['sea', 'all-sea', 'lake', 'impassable', 'deep-sand'], true) && !$hasRoad && !$hasTrack) {
-                return null;
-            }
-            if (in_array('escarpment', $features, true) && !$hasRoad && !$hasTrack) {
-                return null;
-            }
-
-            $base = match ($terrain) {
-                'clear', 'gravel', 'oasis', 'desert' => 1.0,
-                'broken', 'rough', 'scrub', 'delta' => 2.0,
-                'rocky', 'mountain', 'swamp', 'salt-marsh' => 4.0,
-                default => 1.0,
-            };
-
-            $sheet = (string) ($hexInfo['sheet'] ?? '');
-            $inStorm = in_array($sheet, $affected, true);
-
-            if ($hasRoad) {
-                $cost = ($condition === 'rainstorm' && $inStorm) ? ($base * 0.5) : 0.5;
-            } elseif ($hasTrack) {
-                $cost = $base * 0.5;
-            } else {
-                if ($terrain === 'delta' && $condition === 'rainstorm' && $inStorm && !$hasRail) {
-                    return null;
-                }
-                $cost = $base;
-            }
-            if (in_array('wadi', $features, true) && !$hasRoad) {
-                if ($condition === 'rainstorm' && $inStorm) {
-                    return null;
-                }
-                $cost += 1.0;
-            }
-            if ($condition === 'sandstorm' && $inStorm && $terrain !== 'delta') {
-                $cost *= 2.0;
-            }
-            return $cost;
-        };
-
-        // Try full shortest path up to a generous bound, then truncate prefix to $maxCp
-        $full = $map->shortestPath($from, $to, $stepCostFn, 120.0, 0.5);
+        // Try full shortest path within $range, then truncate prefix to $maxCp
+        $full = $map->shortestPath($from, $to, $stepCostFn, $range, 0.5);
         if ($full === null || count($full['path']) < 2) {
             return [$from];
         }
@@ -2702,6 +2738,64 @@ final class OperationalPlanner
             $prefix[] = $b;
         }
         return $prefix;
+    }
+
+    /**
+     * CP a truck convoy spends crossing `$edge` into `$hexInfo`, or null where it may not go.
+     *
+     * @param array<string, mixed> $edge
+     * @param array<string, mixed> $hexInfo
+     * @param string[] $affected
+     */
+    private function truckStepCost(array $edge, array $hexInfo, string $condition, array $affected): ?float
+    {
+        $terrain = strtolower((string) ($hexInfo['terrain'] ?? 'clear'));
+        $features = $edge['features'] ?? [];
+        $hasRoad = in_array('road', $features, true);
+        $hasTrack = in_array('track', $features, true);
+        $hasRail = in_array('railroad', $features, true);
+
+        // Never enter off-road salt-marsh (§53.31 abandonment!) or impassable terrain
+        if ($terrain === 'salt-marsh' && !$hasRoad && !$hasTrack) {
+            return null;
+        }
+        if (in_array($terrain, ['sea', 'all-sea', 'lake', 'impassable', 'deep-sand'], true) && !$hasRoad && !$hasTrack) {
+            return null;
+        }
+        if (in_array('escarpment', $features, true) && !$hasRoad && !$hasTrack) {
+            return null;
+        }
+
+        $base = match ($terrain) {
+            'clear', 'gravel', 'oasis', 'desert' => 1.0,
+            'broken', 'rough', 'scrub', 'delta' => 2.0,
+            'rocky', 'mountain', 'swamp', 'salt-marsh' => 4.0,
+            default => 1.0,
+        };
+
+        $sheet = (string) ($hexInfo['sheet'] ?? '');
+        $inStorm = in_array($sheet, $affected, true);
+
+        if ($hasRoad) {
+            $cost = ($condition === 'rainstorm' && $inStorm) ? ($base * 0.5) : 0.5;
+        } elseif ($hasTrack) {
+            $cost = $base * 0.5;
+        } else {
+            if ($terrain === 'delta' && $condition === 'rainstorm' && $inStorm && !$hasRail) {
+                return null;
+            }
+            $cost = $base;
+        }
+        if (in_array('wadi', $features, true) && !$hasRoad) {
+            if ($condition === 'rainstorm' && $inStorm) {
+                return null;
+            }
+            $cost += 1.0;
+        }
+        if ($condition === 'sandstorm' && $inStorm && $terrain !== 'delta') {
+            $cost *= 2.0;
+        }
+        return $cost;
     }
 
     private function canAxisRaidMalta(GameState $state, DataLoader $data, int $level): bool
@@ -3197,12 +3291,11 @@ final class OperationalPlanner
     }
 
     /**
-     * Forms new truck convoys via `create_convoy` if a side has fewer than 6 active convoys
-     * and has a rear dump/port with supplies.
+     * Forms three small convoys at supplied rear hexes when a side has no truck that can still move.
+     * Otherwise it works with the truck points the scenario gives it.
      */
     private function ensureActiveConvoys(
         GameState $state,
-        DataLoader $data,
         MapGraph $map,
         string $side,
         callable $run
@@ -3210,50 +3303,30 @@ final class OperationalPlanner
         if (!CommandDispatcher::isCommandAllowedInPhase('create_convoy', $state->phase())) {
             return;
         }
-
-        $activeConvoys = 0;
-        $convoysPerHex = [];
-        foreach (($state->logistics()['convoys'] ?? []) as $c) {
-            if (($c['side'] ?? '') === $side && ($c['status'] ?? 'active') !== 'abandoned') {
-                $activeConvoys++;
-                $h = (string) ($c['hex'] ?? '');
-                if ($h !== '') {
-                    $convoysPerHex[$h] = ($convoysPerHex[$h] ?? 0) + 1;
-                }
-            }
-        }
-        if ($activeConvoys >= 6) {
-            return;
-        }
-
-        $stageKey = $state->turn() . ':' . $state->opstage();
-        $hubHexes = $this->findStockedSupplyHubHexes($state, $map, $side, $stageKey);
-        if ($hubHexes === []) {
-            return;
-        }
-
-        $toCreate = 6 - $activeConvoys;
-        foreach ($hubHexes as $hubHex) {
-            if ($toCreate <= 0) {
-                break;
-            }
-            if (($convoysPerHex[$hubHex] ?? 0) >= 2) {
+        foreach ($state->logistics()['convoys'] ?? [] as $c) {
+            if (($c['side'] ?? '') !== $side || ($c['status'] ?? 'active') === 'abandoned') {
                 continue;
             }
-            // Nimble 15-truck desert shuttle (low fuel burn, fast turnaround!)
-            $res = $run([
+            // Trucks stuck without fuel wait for a rescue, so they do not count.
+            $hex = (string) ($c['hex'] ?? '');
+            if ($this->isUnlimitedHub($state, $hex, $side)
+                || (float) ($c['cargo']['fuel'] ?? 0.0) + $this->hexDumpFuel($state, $hex) >= array_sum($c['trucks'] ?? []) * 3) {
+                return;
+            }
+        }
+        $surplus = array_filter($this->assessSupplyPosition($state, $map, $side, [])['surplus'],
+            static fn (array $s): bool => $s['fuel'] >= 100.0);
+        uasort($surplus, static fn (array $a, array $b): int => $b['stores'] <=> $a['stores']);
+        foreach (array_slice(array_keys($surplus), 0, 3) as $hex) {
+            $run([
                 'type' => 'create_convoy',
                 'side' => $side,
                 'nation' => $side === 'cw' ? 'cw' : ($state->turn() >= 23 ? 'de' : 'it'),
-                'hex' => $hubHex,
+                'hex' => $hex,
                 'light' => 4,
                 'medium' => 8,
                 'heavy' => 3,
             ]);
-            if (!empty($res['ok'])) {
-                $convoysPerHex[$hubHex] = ($convoysPerHex[$hubHex] ?? 0) + 1;
-                $toCreate--;
-            }
         }
     }
 
@@ -3377,40 +3450,6 @@ final class OperationalPlanner
                 'path' => $legal[$bestDest]['path'] ?? [$curHex, $bestDest],
             ]);
         }
-    }
-
-    /**
-     * Returns stocked friendly rear supply hub hexes (ports, railhead, or dumps with >= 40 total supplies).
-     *
-     * @return string[]
-     */
-    private function findStockedSupplyHubHexes(GameState $state, MapGraph $map, string $side, string $stageKey): array
-    {
-        $hubScores = [];
-        foreach (($state->logistics()['dumps'] ?? []) as $dump) {
-            if (($dump['side'] ?? '') !== $side || ($dump['type'] ?? 'real') === 'dummy' || empty($dump['hex'])) {
-                continue;
-            }
-            if (($dump['unloaded_stage'] ?? '') === $stageKey && (float) ($dump['unloaded_cp_used'] ?? 0.0) > 0.0) {
-                continue;
-            }
-            $hex = (string) $dump['hex'];
-            if (!$map->hasHex($hex)) {
-                continue;
-            }
-            $total = (float) ($dump['fuel'] ?? 0) + (float) ($dump['water'] ?? 0) + (float) ($dump['ammo'] ?? 0) + (float) ($dump['stores'] ?? 0);
-            if ($total >= 40.0 || $this->isUnlimitedHub($state, $hex, $side)) {
-                $hubScores[$hex] = max($hubScores[$hex] ?? 0.0, $total + ($this->isUnlimitedHub($state, $hex, $side) ? 5000.0 : 0.0));
-            }
-        }
-        if ($side === 'cw') {
-            $railhead = (string) ($state->logistics()['railroad']['cw_railhead'] ?? '');
-            if ($railhead !== '' && $map->hasHex($railhead) && isset($hubScores[$railhead])) {
-                $hubScores[$railhead] += 500.0;
-            }
-        }
-        arsort($hubScores);
-        return array_keys($hubScores);
     }
 
     private function isUnlimitedHub(GameState $state, string $hex, string $side): bool
@@ -3653,22 +3692,6 @@ final class OperationalPlanner
             return 40;
         }
         return max(30, (int) ($convoy['cpa_base'] ?? 30));
-    }
-
-    /**
-     * @return array<string, array<string, mixed>>
-     */
-    private function indexTruckSpecs(DataLoader $data): array
-    {
-        $table = $data->table('truck-characteristics');
-        $out = [];
-        foreach (($table['rows'] ?? []) as $r) {
-            $cls = strtolower((string) ($r['type'] ?? $r['class'] ?? ''));
-            if ($cls !== '') {
-                $out[$cls] = $r;
-            }
-        }
-        return $out;
     }
 
     private function hexDumpFuel(GameState $state, string $hex): float
