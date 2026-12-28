@@ -453,10 +453,11 @@ final class CommandStaff
             }
         }
         $history = compact('digest', 'memories');
+        $plan = $councilContext['campaign_plan'] ?? [];
 
         // Normalize orders and exchanges separately so a reply cannot supersede a directive.
         $record = function (string $role, array $res, int $round, ?string $recipient = null, ?string $topic = null)
-            use (&$messages, &$directives, $stage, $side, $turn, $opstage, $sitrep, $map): array {
+            use (&$messages, &$directives, $stage, $side, $turn, $opstage, $sitrep, $map, $plan): array {
             $structured = $res['structured'] ?? [];
             $message = $stage + [
                 'role' => $role,
@@ -477,7 +478,7 @@ final class CommandStaff
                 'priority_hexes' => $sitrep['objective_hexes'] ?? [],
                 'role' => $role,
                 'side' => $side,
-            ]);
+            ] + ($role === 'cinc' && $plan ? ['posture' => $plan['recommended_posture']] : []));
 
             $validated['priority'] = $role === 'cinc' ? 90 : min(89, $validated['priority']);
             $directives[$role] = [
@@ -575,7 +576,8 @@ final class CommandStaff
                     'messages' => [
                         ['role' => 'system', 'content' => CommanderProfiles::promptPersonaBlock(
                             $side, $role, $this->llm->commanderProfile($side, $role), $turn
-                        ) . " As $side $role, answer $challenger on $topic using only these reports. Return JSON with a concise dispatch."],
+                        ) . " As $side $role, answer $challenger on $topic using only these reports. "
+                            . 'Respond ONLY with valid JSON: {"dispatch": string}. Put the whole answer in dispatch as plain text, at most 80 words.'],
                         ['role' => 'user', 'content' => json_encode($exchange, JSON_INVALID_UTF8_SUBSTITUTE)],
                     ],
                 ];
@@ -587,7 +589,7 @@ final class CommandStaff
 
         $order = [];
         if ($hasCinc) {
-            $reports = $history + ['subordinate_briefs' => $briefs, 'rebuttals' => $rebuttals];
+            $reports = $history + ['subordinate_briefs' => $briefs, 'rebuttals' => $rebuttals] + ($plan ? ['campaign_plan' => $plan] : []);
             if ($debate) {
                 $progress(['active' => true, 'round' => 3, 'label' => 'R3 C-in-C Synthesis']);
             }
@@ -1272,7 +1274,19 @@ final class CommandStaff
                 . 'production_focus (heavy_armour|anti_tank_artillery|trucks|infantry), '
                 . 'air_doctrine (balanced|cap_supremacy|close_support|interdiction). '
                 . 'In memory_notes record ONLY concrete events or battlefield changes from THIS turn. '
-                . 'No slogans, plans or repeated lessons. Return [] if none, otherwise at most two short strings.';
+                . 'No slogans, plans or repeated lessons. Return [] if none, otherwise at most two short strings. '
+                . 'Your posture binds the whole army: offensive = attack schwerpunkt_hex now; defensive = hold ground and dig in; '
+                . 'consolidate = build up supply with no major attack; withdraw = fall back. '
+                . 'posture, objective and dispatch must state the same decision. '
+                . 'Write the short order fields first, then objective, dispatch, disagreement, recommendations and memory_notes. '
+                . 'Keep dispatch under 120 words, disagreement under 40 words and recommendations to three short sentences.';
+            if (isset($reports['campaign_plan'])) {
+                $system .= empty($reports['campaign_plan']['human_order'])
+                    ? ' campaign_plan is the staff proposal for this Game-Turn. Follow it, or overrule it and say why. '
+                        . 'Stockpiling alone never wins. When it recommends offensive the build-up is done, so attack unless '
+                        . 'a large share of the army lacks water, fuel or ammo. A few short units are normal in the desert.'
+                    : ' campaign_plan is a standing order from the human commander. Use its posture and target and explain how to carry it out.';
+            }
         }
         $userPayload = $reports + [
             'reason' => $reason,

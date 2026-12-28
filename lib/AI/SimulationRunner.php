@@ -747,13 +747,22 @@ final class SimulationRunner
             $context['progress'] = fn (array $update) => $this->store->setCouncilProgress($campaignId,
                 $update + ['side' => $side, 'turn' => $state->turn()]);
         }
+        $previous = $state->toArray()['ai_directives'][$side] ?? [];
+        if (in_array('cinc', $roles, true)) {
+            $sitrep = $this->staff->buildSitrep($state, $this->data, $side);
+            $hexes = ($previous['priority_hexes'] ?? []) ?: $sitrep['objective_hexes'];
+            $plan = self::campaignOrder($state, $side, $previous, ['operation_name' => '', 'priority_hexes' => $hexes,
+                'schwerpunkt_hex' => $previous['schwerpunkt_hex'] ?? $hexes[0] ?? null], $sitrep['friendly']);
+            $context['campaign_plan'] = ['phase' => $plan['campaign_phase'] ?? null, 'target_hex' => $plan['schwerpunkt_hex'] ?? null,
+                'turns_remaining' => $plan['phase_turns_remaining'], 'recommended_posture' => $plan['posture'],
+                'human_order' => !empty($plan['human_issued'])];
+        }
         $result = $this->staff->conveneStaff($state, $this->data, $side, $roles, $aiConfig, $reason,
             $context + compact('digest', 'memories') + ['council_config' => $cfg]);
 
         // Update llm_calls telemetry in state
         $arr = LogisticsEngine::readState($state);
         if (isset($result['directives']['cinc'])) {
-            $previous = $arr['ai_directives'][$side] ?? [];
             $order = self::campaignOrder($state, $side, $previous, $result['directives']['cinc']['directive'], $result['sitrep']['friendly']);
             $result['council']['consensus_posture'] = $order['posture'];
             foreach ($result['messages'] as &$dispatch) {
@@ -1031,6 +1040,8 @@ final class SimulationRunner
         $preferred = $side === 'cw' && $turn >= 25 ? ['C4321', 'C4807', 'B5925', 'A4827'] : [];
         $target = array_values(array_intersect(array_merge($preferred, $order['priority_hexes']), $targets))[0]
             ?? $order['schwerpunkt_hex'];
+        $goal = $target;
+        $name = $order['operation_name'];
         $phase = $old['campaign_phase'] ?? null;
         $left = ($old['phase_turns_remaining'] ?? 0) - max(0, $turn - ($old['phase_turn'] ?? $turn));
         $strained = ($friendly['low_fuel_pct'] ?? 0) >= 30 || ($friendly['dehydrated_units'] ?? 0) >= 3;
@@ -1052,6 +1063,20 @@ final class SimulationRunner
             $phase = 'stockpile';
             $left = $strained ? 2 : 1;
         }
+        // The commander, not the clock, decides whether the army attacks.
+        if (isset($order['posture'])) {
+            $attacking = in_array($phase, ['breakthrough', 'exploit'], true);
+            if ($order['posture'] === 'offensive' && !$attacking) {
+                $target = $phase === 'consolidate_port' ? $goal : $target;
+                $phase = 'breakthrough';
+                $left = 2;
+                $order['operation_name'] = $name;
+            } elseif ($order['posture'] !== 'offensive' && $attacking) {
+                $phase = 'stockpile';
+                $left = 1;
+                $order['operation_name'] = $name;
+            }
+        }
         $order['schwerpunkt_hex'] = $target;
         $order['priority_hexes'] = array_values(array_unique(array_filter([$target, ...$order['priority_hexes']])));
         $tuning = match ($phase) {
@@ -1062,7 +1087,8 @@ final class SimulationRunner
             'exploit' => ['posture' => 'offensive', 'assault_doctrine' => 'armored_flank', 'ration_policy' => 'fuel_to_armour'],
             'consolidate_port' => ['posture' => 'defensive', 'min_attack_odds' => 2.7],
         };
-        return $meta + ['campaign_phase' => $phase, 'phase_turns_remaining' => $left, 'phase_target_hex' => $target] + $tuning + $order;
+        return $meta + ['campaign_phase' => $phase, 'phase_turns_remaining' => $left, 'phase_target_hex' => $target]
+            + array_intersect_key($order, ['posture' => true]) + $tuning + $order;
     }
 
     // Read only resolved engagements and own service outcomes, never enemy rear activity.

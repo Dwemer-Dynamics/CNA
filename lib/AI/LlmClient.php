@@ -374,22 +374,16 @@ final class LlmClient
 
         $structured = self::extractJson($rawContent);
         $prose = self::withoutFences($rawContent);
-        if ($structured === null) {
-            $mock = $this->generateMockResponse($role, $context, false, null, $latencyMs);
-            $structured = $mock['structured'];
-            if ($prose !== '' && !preg_match('/[{\[]|"(dispatch|objective)"\s*:/i', $prose)) {
-                $structured['dispatch'] = $prose;
-            }
+        if ($structured === null && $prose !== '' && !preg_match('/[{\[]|"(dispatch|objective)"\s*:/i', $prose)) {
+            $structured = ['dispatch' => $prose] + $this->generateMockResponse($role, $context, false, null, $latencyMs)['structured'];
         }
-        $dispatchText = '';
-        foreach (['dispatch', 'objective'] as $key) {
-            if (is_string($structured[$key] ?? null)) {
-                $dispatchText = self::withoutFences($structured[$key]);
-                if ($dispatchText !== '' && !preg_match('/^\s*[\[{]/', $dispatchText)) {
-                    break;
-                }
-                $dispatchText = '';
+        $dispatchText = self::readableText($structured ?? []);
+        if ($dispatchText === '' && !isset($structured['posture'])) {
+            $err = 'Provider returned no readable dispatch.';
+            if ($allowFallback) {
+                return $this->generateMockResponse($role, $context, true, $err, $latencyMs);
             }
+            return $this->errorResult($mode, $model, $latencyMs, $err);
         }
         $structured['dispatch'] = $dispatchText = $dispatchText ?: 'No readable dispatch received.';
 
@@ -477,7 +471,19 @@ final class LlmClient
             }
         }
 
-        // Recover only readable text, never tactical fields from an incomplete order.
+        // A reply cut off by the token limit still holds complete fields. Keep those, never a half-written one.
+        $complete = [];
+        $cut = $first === false ? '' : substr($trimmed, $first);
+        while (($comma = strrpos($cut, ',')) !== false) {
+            $cut = substr($cut, 0, $comma);
+            $decoded = json_decode($cut . '}', true);
+            if (is_array($decoded)) {
+                $complete = $decoded;
+                break;
+            }
+        }
+
+        // Unfinished prose is still worth reading.
         $partial = [];
         if (preg_match_all('/"(dispatch|objective)"\s*:\s*"((?:[^"\\\\]++|\\\\.)*)/s', $trimmed, $matches, PREG_SET_ORDER)) {
             foreach ($matches as [, $key, $value]) {
@@ -487,7 +493,27 @@ final class LlmClient
                 }
             }
         }
-        return $partial ?: null;
+        return $complete + $partial ?: null;
+    }
+
+    // Models rename or nest the dispatch, so fall back to the longest sentence in the reply.
+    private static function readableText(array $structured): string
+    {
+        $found = [];
+        array_walk_recursive($structured, static function ($value, $key) use (&$found): void {
+            $text = is_string($value) ? self::withoutFences($value) : '';
+            if ($text !== '' && !preg_match('/^\s*[\[{]/', $text)) {
+                $found[$key] ??= $text;
+            }
+        });
+        foreach (['dispatch', 'rebuttal', 'response', 'reply', 'answer', 'message', 'objective'] as $key) {
+            if (isset($found[$key])) {
+                return $found[$key];
+            }
+        }
+        $found = array_filter($found, static fn (string $text): bool => str_contains($text, ' '));
+        usort($found, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+        return $found[0] ?? '';
     }
 
     private static function withoutFences(string $text): string
@@ -619,9 +645,10 @@ final class LlmClient
         ];
     }
 
-    public function generateMockCincSynthesis(string $side, array $sitrep, array $subordinateBriefs, array $rebuttals, array $memories = [], array $scores = []): array
+    public function generateMockCincSynthesis(string $side, array $sitrep, array $subordinateBriefs, array $rebuttals, array $memories = [], array $scores = [], array $plan = []): array
     {
         $directive = $this->generateMockResponse('cinc', ['side' => $side, 'sitrep' => $sitrep], false, null)['structured'];
+        $crisis = in_array($directive['posture'], ['consolidate', 'withdraw'], true);
         $notes = [];
         $staff = [];
         foreach ([$subordinateBriefs, $rebuttals] as $round => $entries) {
@@ -662,6 +689,10 @@ final class LlmClient
                 $directive['posture'] = 'consolidate';
             }
         }
+        // Follow the campaign plan unless the army is in no state to.
+        if (!$crisis && isset($plan['recommended_posture'])) {
+            $directive['posture'] = $plan['recommended_posture'];
+        }
         $order = "Adopt {$directive['posture']} posture. Give {$directive['supply_priority']} priority and assign air to {$directive['air_priority']}.";
         $prior = self::argument($memories ? end($memories) : '');
         $directive['dispatch'] = trim(implode(' ', $notes) . ($prior !== '' ? " Recall “{$prior}”." : '') . " $order");
@@ -701,7 +732,8 @@ final class LlmClient
                 $context['challenge_text'], $sitrep, $context['own_brief'] ?? []);
         } elseif ($role === 'cinc' && isset($context['subordinate_briefs'])) {
             $round = $this->generateMockCincSynthesis($side, $sitrep, $context['subordinate_briefs'],
-                $context['rebuttals'] ?? [], $context['memories'] ?? [], array_column($context['credibility'] ?? [], 'score', 'role'));
+                $context['rebuttals'] ?? [], $context['memories'] ?? [], array_column($context['credibility'] ?? [], 'score', 'role'),
+                $context['campaign_plan'] ?? []);
         }
         if (isset($round)) {
             return [

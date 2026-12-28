@@ -66,6 +66,8 @@ $fence = str_repeat(chr(96), 3);
 $check(LlmClient::extractJson($fence . 'json {"dispatch":"Advance"}' . $fence)['dispatch'] === 'Advance', 'Fences');
 $partial = LlmClient::extractJson($fence . 'json {"objective":"Hold","dispatch":"Save \"fuel\" at C4807');
 $check($partial === ['objective' => 'Hold', 'dispatch' => 'Save "fuel" at C4807'], 'Truncated dispatch');
+$cutOff = LlmClient::extractJson('{"posture":"defensive","priority_hexes":["C4321","C4807"],"dispatch":"Hold, dig in","recommendations":["Send water, th');
+$check($cutOff === ['posture' => 'defensive', 'priority_hexes' => ['C4321', 'C4807'], 'dispatch' => 'Hold, dig in'], 'Cut-off order keeps its complete fields');
 $staff = new CommandStaff();
 $prompt = new ReflectionMethod($staff, 'buildRolePrompt');
 foreach (['logistics' => 'pasta', 'frontline' => 'Schwerpunkt', 'air' => 'CAP', 'rear' => 'minefields'] as $role => $term) {
