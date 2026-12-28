@@ -355,33 +355,11 @@ final class TurnDriver
         $turn = (int) ($arr['turn'] ?? 1);
         $events = [];
 
-        // 1. Activate any scheduled on-state reinforcement units due on this turn
         if (!isset($arr['units']) || !is_array($arr['units'])) {
             $arr['units'] = [];
         }
-        foreach ($arr['units'] as $uid => &$u) {
-            if (($u['status'] ?? '') !== 'reinforcement') {
-                continue;
-            }
-            $arrTurn = (int) ($u['arrives']['turn'] ?? 999);
-            if ($arrTurn <= $turn) {
-                $u['status'] = 'active';
-                if (($u['hex'] ?? null) === null) {
-                    $u['hex'] = (($u['side'] ?? 'cw') === 'cw') ? 'E3613' : 'A0126';
-                }
-                $events[] = LogisticsEngine::makeEvent(
-                    $arr,
-                    'system',
-                    (string) ($u['side'] ?? 'cw'),
-                    '4.43',
-                    "Reinforcement {$u['name']} ({$uid}) arrived at {$u['hex']}.",
-                    'unit_reinforcement'
-                );
-            }
-        }
-        unset($u);
 
-        // 2. Check reinforcement-schedule.json (with E-035 errata!) for scheduled arrivals & withdrawals
+        // 1. Check reinforcement-schedule.json (with E-035 errata!) for scheduled arrivals & withdrawals
         $sched = $data->table('reinforcement-schedule', true);
         $oa = $data->oa();
         $buildIndexes = GameState::loadBuildIndexes($data);
@@ -402,19 +380,20 @@ final class TurnDriver
                     $arr['units'][$uid]['hex'] = null;
                     $events[] = LogisticsEngine::makeEvent($arr, 'system', $side, '4.43/E-035', "Scheduled withdrawal: {$uid} removed from play.", 'unit_withdrawal');
                 } elseif ($kind === 'arrives' && !isset($arr['units'][$uid])) {
-                    $entryHex = ($side === 'cw') ? 'E3613' : 'A0126';
                     $built = GameState::buildUnitFromOa(
                         $oa,
                         $uid,
                         $side,
-                        $entryHex,
+                        null,
                         null,
                         $buildIndexes['uc'],
                         $buildIndexes['ws'],
                         $turn
                     );
                     if ($built !== null) {
-                        $built['arrives'] = ['turn' => $turn, 'opstage' => (int) ($row['opstage'] ?? 1)];
+                        $built['arrives'] = ['turn' => $turn, 'opstage' => (int) ($row['opstage'] ?? 1),
+                            'alexandria' => in_array('Arrives in Alexandria.', $row['notes'] ?? [], true)];
+                        $built['status'] = 'reinforcement';
                         if ($rowTrucks !== null && !$trucksAssigned) {
                             $built['trucks_assigned'] = [
                                 'light' => (int) ($rowTrucks['light'] ?? 0),
@@ -427,10 +406,41 @@ final class TurnDriver
                             $trucksAssigned = true;
                         }
                         $arr['units'][$uid] = $built;
-                        $events[] = LogisticsEngine::makeEvent($arr, 'system', $side, '4.43/E-035', "Scheduled reinforcement {$built['name']} ({$uid}) arrived at {$entryHex}.", 'unit_reinforcement');
                     }
                 }
             }
+        }
+
+        // 2. Land every reinforcement that is due. The Commonwealth enters at Cairo unless its row names Alexandria,
+        // within stacking (§20.12, §20.14); units with no friendly entry hex open to them wait for a later turn.
+        $cityStacking = (float) array_column($data->table('terrain-effects', true)['rows'], 'stacking', 'terrain')['major-city'];
+        foreach ($arr['units'] as $uid => $u) {
+            if (($u['status'] ?? '') !== 'reinforcement' || (int) ($u['arrives']['turn'] ?? 999) > $turn) {
+                continue;
+            }
+            $side = (string) ($u['side'] ?? 'cw');
+            $entryHex = $u['hex'] ?? null;
+            if ($entryHex === null) {
+                LogisticsEngine::writeState($state, $arr);
+                $load = [];
+                foreach ($side === 'axis' ? ['A0126'] : (!empty($u['arrives']['alexandria']) ? ['E3613', 'E3714']
+                    : ['E1730', 'E1829', 'E1830', 'E1930', 'E1931']) as $hex) {
+                    $points = $state->stackingPointsInHex($hex, $side, false, $map);
+                    if ($state->hexOwner($hex) !== GameState::enemySide($side) && $state->enemyUnitsInHex($hex, $side) === []
+                        && ($side === 'axis' || $points + $state->unitStackingPoints(['hex' => $hex] + $u, $hex, $map) <= $cityStacking)) {
+                        $load[$hex] = $points;
+                    }
+                }
+                $entryHex = $load === [] ? null : (string) array_search(min($load), $load, true);
+            }
+            if ($entryHex !== null) {
+                $arr['units'][$uid]['status'] = 'active';
+                $arr['units'][$uid]['hex'] = $entryHex;
+            } elseif ((int) $u['arrives']['turn'] !== $turn) {
+                continue;
+            }
+            $events[] = LogisticsEngine::makeEvent($arr, 'system', $side, '4.43/E-035', "Reinforcement {$u['name']} ({$uid}) "
+                . ($entryHex === null ? 'is waiting for room at a friendly entry hex.' : "arrived at {$entryHex}."), 'unit_reinforcement');
         }
 
         // 3. Rommel Germany recall roll (§31.0: 2d6 == 12 recalls Rommel for the turn)

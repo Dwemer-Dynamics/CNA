@@ -30,6 +30,9 @@ use CNA\Engine\TurnDriver;
  */
 final class SimulationRunner
 {
+    /** Coastal ports from west to east. */
+    private const COAST = ['A4827', 'B5925', 'C4807', 'C4321', 'C4021', 'D3714'];
+
     private DataLoader $data;
     private CommandDispatcher $dispatcher;
     private TurnDriver $turnDriver;
@@ -755,6 +758,7 @@ final class SimulationRunner
                 'schwerpunkt_hex' => $previous['schwerpunkt_hex'] ?? $hexes[0] ?? null], $sitrep['friendly']);
             $context['campaign_plan'] = ['phase' => $plan['campaign_phase'] ?? null, 'target_hex' => $plan['schwerpunkt_hex'] ?? null,
                 'turns_remaining' => $plan['phase_turns_remaining'], 'recommended_posture' => $plan['posture'],
+                'supply_check_passed' => self::fitToAttack($sitrep['friendly']),
                 'human_order' => !empty($plan['human_issued'])];
         }
         $result = $this->staff->conveneStaff($state, $this->data, $side, $roles, $aiConfig, $reason,
@@ -1011,13 +1015,20 @@ final class SimulationRunner
         $this->staff->llm()->useRoster($this->roster);
     }
 
+    // A few short units are normal in the desert, so only a large share of the army holds back an attack.
+    private static function fitToAttack(array $friendly): bool
+    {
+        return ($friendly['low_fuel_pct'] ?? 0) < 30
+            && max($friendly['dehydrated_units'] ?? 0, $friendly['low_ammo_units'] ?? 0) < 0.25 * max(1, $friendly['active_units'] ?? 1);
+    }
+
     // Count game turns once, even across worker restarts or multiple crisis councils.
     public static function campaignOrder(GameState $state, string $side, array $old, array $order, array $friendly): array
     {
         $turn = $state->turn();
         $ports = [];
         foreach ($state->logistics()['ports'] ?? [] as $port) {
-            if (in_array($port['hex'], ['C4807', 'C4321', 'C4021', 'B5925', 'A4827', 'D3714'], true)) {
+            if (in_array($port['hex'], self::COAST, true)) {
                 $ports[$port['hex']] = $port['side'];
             }
         }
@@ -1036,27 +1047,46 @@ final class SimulationRunner
             return $meta + ['phase_turns_remaining' => max(0, ($old['phase_turns_remaining'] ?? 2)
                 - max(0, $turn - ($old['phase_turn'] ?? $turn)))] + $old;
         }
-        $targets = array_keys($ports, GameState::enemySide($side), true);
-        $preferred = $side === 'cw' && $turn >= 25 ? ['C4321', 'C4807', 'B5925', 'A4827'] : [];
+        $delta = [];
+        $targets = array_values(array_intersect(self::COAST, array_keys($ports, GameState::enemySide($side), true)));
+        // The automatic victory (§64.71) needs Alexandria and Cairo, but only once the coast road is open.
+        if ($side === 'cw' || $targets === []) {
+            foreach (['E3613', 'E3714', 'E1730', 'E1829', 'E1830', 'E1930', 'E1931'] as $hex) {
+                if (($state->hexOwner($hex) === 'axis') === ($side === 'cw')) {
+                    $delta[] = $hex;
+                }
+            }
+            $targets = array_merge($targets, $delta);
+        }
+        // A target that is already ours pins the army in place, so take the nearest enemy-held one instead.
+        $next = $side === 'axis' ? $targets[0] ?? null : $targets[array_key_last($targets)] ?? null;
+        $held = static fn (?string $hex): bool => $hex !== null && ($ports[$hex] ?? $state->hexOwner($hex)) === $side
+            && $state->enemyUnitsInHex($hex, $side) === [];
+        // The Commonwealth retakes Alexandria and Cairo before it drives west.
+        $preferred = $side === 'cw' ? array_merge($delta, $turn >= 25 ? ['C4321', 'C4807', 'B5925', 'A4827'] : []) : [];
         $target = array_values(array_intersect(array_merge($preferred, $order['priority_hexes']), $targets))[0]
-            ?? $order['schwerpunkt_hex'];
+            ?? ($held($order['schwerpunkt_hex']) ? $next : null) ?? $order['schwerpunkt_hex'];
         $goal = $target;
+        $planned = $old['phase_target_hex'] ?? $target;
+        if (($old['campaign_phase'] ?? null) !== 'consolidate_port' && $held($planned)) {
+            $planned = $target;
+        }
         $name = $order['operation_name'];
         $phase = $old['campaign_phase'] ?? null;
         $left = ($old['phase_turns_remaining'] ?? 0) - max(0, $turn - ($old['phase_turn'] ?? $turn));
-        $strained = ($friendly['low_fuel_pct'] ?? 0) >= 30 || ($friendly['dehydrated_units'] ?? 0) >= 3;
+        $strained = !self::fitToAttack($friendly);
         if ($captured || !empty($old['collapse_pending'])) {
             $phase = 'exploit';
             $left = 2;
         } elseif ($left > 0) {
-            $target = $old['phase_target_hex'] ?? $target;
+            $target = $planned;
             $order['operation_name'] = $old['operation_name'];
         } elseif ($phase === 'exploit') {
             $phase = 'consolidate_port';
             $target = array_key_last($recent) ?? $target;
             $left = 1;
-        } elseif ($phase === 'stockpile' || (!$phase && !$strained && !isset($ports[$target]))) {
-            $target = $old['phase_target_hex'] ?? $target;
+        } elseif (!$strained && ($phase === 'stockpile' || (!$phase && !isset($ports[$target])))) {
+            $target = $planned;
             $phase = 'breakthrough';
             $left = $side === 'cw' && $turn >= 25 ? 3 : 2;
         } else {

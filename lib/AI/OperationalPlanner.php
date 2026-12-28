@@ -2225,7 +2225,8 @@ final class OperationalPlanner
                 'stores' => in_array($u['unit_type'] ?? '', ['hq', 'engineer'], true) ? 2.0 : max(1, $sp) * 8.0,
                 'fuel' => $vehicles ? 1.5 * max(24.0, (float) ($u['supply_caps']['fuel'] ?? 24.0)) : 0.0,
                 'ammo' => $state->isCombatUnit($u) ? $sp * 3.0 : 0.0,
-                'water' => ($class === 'infantry' ? min(1, $sp) : $sp) * 5.0 * $waterMult
+                'water' => (($class === 'infantry' ? min(1, $sp) : $sp) * 5.0
+                        + ($vehicles || ($u['unit_type'] ?? '') === 'hq' ? array_sum($u['trucks_assigned'] ?? []) : 0)) * $waterMult
                     + (($u['nation'] ?? '') === 'it' ? 2.0 : 0.0),
             ];
             $hexNeed[$hex] ??= $zero;
@@ -3328,6 +3329,7 @@ final class OperationalPlanner
         if (!CommandDispatcher::isCommandAllowedInPhase('create_convoy', $state->phase())) {
             return;
         }
+        $running = 0;
         foreach ($state->logistics()['convoys'] ?? [] as $c) {
             if (($c['side'] ?? '') !== $side || ($c['status'] ?? 'active') === 'abandoned') {
                 continue;
@@ -3336,13 +3338,17 @@ final class OperationalPlanner
             $hex = (string) ($c['hex'] ?? '');
             if ($this->isUnlimitedHub($state, $hex, $side)
                 || (float) ($c['cargo']['fuel'] ?? 0.0) + $this->hexDumpFuel($state, $hex) >= array_sum($c['trucks'] ?? []) * 3) {
-                return;
+                $running++;
             }
+        }
+        // One convoy caught in a siege must not stop the rest of the army from being supplied.
+        if ($running >= 3) {
+            return;
         }
         $surplus = array_filter($this->assessSupplyPosition($state, $map, $side, [])['surplus'],
             static fn (array $s): bool => $s['fuel'] >= 100.0);
         uasort($surplus, static fn (array $a, array $b): int => $b['stores'] <=> $a['stores']);
-        foreach (array_slice(array_keys($surplus), 0, 3) as $hex) {
+        foreach (array_slice(array_keys($surplus), 0, 3 - $running) as $hex) {
             $run([
                 'type' => 'create_convoy',
                 'side' => $side,

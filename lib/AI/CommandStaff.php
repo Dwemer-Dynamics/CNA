@@ -1266,7 +1266,7 @@ final class CommandStaff
                 'frontline' => 'front-line SP ratios, weak points, Schwerpunkt assault hex, armour flanking vs fortress-storming odds and cohesion.',
                 'air' => 'ready squadrons, CAP coverage, enemy bombers, Malta raids and CAS vs convoy interdiction.',
                 default => 'ports, coastal shipping, harbour damage, railhead security, defensive minefields, replacement pools and production queue priorities.',
-            };
+            } . ' Keep objective to one sentence, dispatch under 120 words, disagreement under 40 words and recommendations to three short sentences.';
         } else {
             $system .= ' Weight more credible officers higher in disputes and prepare fires in threatened sectors. Resolve disputes in a binding order. Also include operation_name, schwerpunkt_hex, '
                 . 'assault_doctrine (attrition_barrage|armored_flank|fortress_storm), min_attack_odds (1.5 to 3.0), '
@@ -1283,8 +1283,10 @@ final class CommandStaff
             if (isset($reports['campaign_plan'])) {
                 $system .= empty($reports['campaign_plan']['human_order'])
                     ? ' campaign_plan is the staff proposal for this Game-Turn. Follow it, or overrule it and say why. '
-                        . 'Stockpiling alone never wins. When it recommends offensive the build-up is done, so attack unless '
-                        . 'a large share of the army lacks water, fuel or ammo. A few short units are normal in the desert.'
+                        . 'Stockpiling alone never wins. supply_check_passed means most of the army has water, fuel and ammo: '
+                        . 'a few short units, evaporation and small railheads are normal in the desert and are not reasons to wait. '
+                        . 'When it is true and the plan recommends offensive, attack, or name a weaker target and attack that. '
+                        . 'Wait only for a specific enemy threat you can name.'
                     : ' campaign_plan is a standing order from the human commander. Use its posture and target and explain how to carry it out.';
             }
         }
